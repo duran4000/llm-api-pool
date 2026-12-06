@@ -20,6 +20,7 @@ from auto_router import request_modalities, has_data_uri_image
 from base import UpstreamError
 from client_origin import RESOLVER as DEFAULT_ORIGIN_RESOLVER
 from common import estimate_tokens, MODEL_CID_SEP, parse_model_ref
+from model_health import is_quota_exhausted
 import rc_trace
 import chain_fail_trace
 
@@ -474,8 +475,13 @@ async def chat_completions(request: Request):
         except Exception:
             pass
         # 真实模型名：虚拟模型取 resolved 里的名字，与健康度/选路同口径。
-        stat_model = parse_model_ref(resolved or base_model)[0]
-        stat_channel = source if source and source != "none" else ""
+        # 额度耗尽时链首失败会走 source=none 兜底，此时 resolved 形如
+        # "MiniMax-M3@minimax"，要靠它带出的 cid 把额度状态记到对应模型上；
+        # 否则失败被丢掉，状态页会一直显示正常。
+        stat_model, stat_hint = parse_model_ref(resolved or base_model)
+        # 直接指定 "模型@供应商" 时链首失败不会回填 resolved，hint 在 raw_model 里。
+        stat_hint = stat_hint or cid_hint
+        stat_channel = source if source and source != "none" else (stat_hint or "")
         # 历史累计 token：只在成功且有 token 时入账。账本挂在 app.state，
         # 与管理页「重置统计」联动，但不受热重载重建 pool 影响。
         # 按 (真实模型, 供应商) 同时记明细，虚拟模型的 token 不挂在虚拟名上。
@@ -491,8 +497,11 @@ async def chat_completions(request: Request):
         # 虚拟模型用 resolved 里的真实模型名；source=none 不算样本。
         try:
             mh = getattr(request.app.state, "model_health", None)
-            if mh is not None and stat_channel:
-                mh.record_call(stat_model, source, ok,
+            # source=none 只补额度失败：普通失败不知道是哪个通道，不算样本；
+            # 额度错误是账户级事实，resolved 带出的 cid 足以归集。
+            if mh is not None and stat_channel and (
+                    source != "none" or is_quota_exhausted(error)):
+                mh.record_call(stat_model, stat_channel, ok,
                                error=error, latency=latency)
         except Exception:
             pass

@@ -386,6 +386,17 @@ def test_quota_exhausted_not_counted():
     check("额度用尽状态标注", s["state"] == "quota_exhausted", s)
     check("额度原因保留", "Token Plan" in (s["reason"] or ""), s)
 
+    # 兜底路径：链首失败时 source=none，resolved 带出的 cid 必须能把额度
+    # 状态记到对应模型上，否则状态页会一直显示正常。
+    from common import parse_model_ref
+    m, cid = parse_model_ref("MiniMax-M3@minimax")
+    check("兜底 resolved 解析出真实 cid", (m, cid) == ("MiniMax-M3", "minimax"), (m, cid))
+    mh4 = ModelHealth({"min_calls": 3})
+    mh4.record_call(m, cid, False, qerr)
+    s4 = mh4.state_for(m, cid)
+    check("兜底额度失败被标注", s4["state"] == "quota_exhausted", s4)
+    check("兜底额度失败不进健康度", s4["health_total"] == 0, s4)
+
     # 额度恢复：后续调用成功，健康度与成功率都回到正常，无需重置。
     mh.record_call("m1", "a", True)
     mh.record_call("m1", "a", True)

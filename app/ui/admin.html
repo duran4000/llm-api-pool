@@ -225,7 +225,7 @@
     <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <span>模型 Token 用量
         <span style="color:var(--muted);font-weight:400;font-size:12px"
-              title="按真实模型 + 供应商归集；明细从升级重启后开始累计，历史总量仍见上方「累计 Token」卡片">（按真实模型 + 供应商 · 明细自升级后起算）</span>
+              title="按真实模型 + 供应商归集；含已分配的历史 token 与升级后的新请求，明细合计等于上方累计总量">（按真实模型 + 供应商 · 含历史归集）</span>
       </span>
     </div>
     <div class="card" style="padding:0;overflow:hidden">
@@ -1240,7 +1240,10 @@ function renderTokenByModel(rows, grandTotal) {
     return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " "
       + p(d.getHours()) + ":" + p(d.getMinutes());
   };
-  const list = (Array.isArray(rows) ? rows : [])
+  // 后端快照里 by_model 是 {key: row} 对象，不是数组；两种形态都要能吃。
+  const source = Array.isArray(rows) ? rows
+    : (rows && typeof rows === "object" ? Object.keys(rows).map(k => rows[k]) : []);
+  const list = source
     .filter(r => r && r.model && r.channel)
     .map(r => {
       const p = Number(r.prompt_tokens) || 0;
@@ -1249,7 +1252,7 @@ function renderTokenByModel(rows, grandTotal) {
     })
     .sort((a, b) => b.total - a.total);
   if (!list.length) {
-    return '<tr><td colspan="7" class="empty">按模型明细自本次升级重启后开始累计，历史总量见上方「累计 Token」卡片</td></tr>';
+    return '<tr><td colspan="7" class="empty">暂无按模型明细（重置统计后会清空）</td></tr>';
   }
   const total = Number(grandTotal) || 0;
   return list.map(x => {
