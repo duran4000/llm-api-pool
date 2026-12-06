@@ -1,0 +1,149 @@
+{
+  "host": "0.0.0.0",
+  "port": 8090,
+  "keys": [
+    "sk-local-pool"
+  ],
+  "require_key": true,
+  "public_prefixes": [
+    "/v1/",
+    "/healthz"
+  ],
+  "pool": {
+    "fail_threshold": 3,
+    "cooldown": 300,
+    "half_open_probes": 1,
+    "affinity_window": 15,
+    "prefer_official": false
+  },
+  "model_pool": [
+    {
+      "id": "deepseek-chat",
+      "providers": [
+        "official",
+        "web"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "auto",
+      "providers": [
+        "mobilework"
+      ],
+      "enabled": true,
+      "capabilities": ["text"]
+    }
+  ],
+  "auto_router": {
+    "enabled": true,
+    "id": "auto-router",
+    "strategy": "priority",
+    "rotation_scope": "client",
+    "affinity_window": 600,
+    "candidates": []
+  },
+  "dynamic_sort": {
+    "enabled": false,
+    "window_minutes": 30,
+    "health_high": 95,
+    "health_low": 70,
+    "lead_ratio": 0.2,
+    "rebalance_cooldown": 300,
+    "observation_every": 5,
+    "quiet_freeze": true,
+    "preferred_models": []
+  },
+  "health_check": {
+    "enabled": true,
+    "interval": 30,
+    "fail_threshold": 2,
+    "ok_threshold": 2,
+    "auto_disable": true
+  },
+  "quiet_hours": {
+    "enabled": false,
+    "ranges": ["23:00-07:00"]
+  },
+  "model_health": {
+    "enabled": true,
+    "interval": 300,
+    "catalog_check": true,
+    "min_calls": 5,
+    "min_success_rate": 0.6,
+    "auto_disable_missing": true,
+    "auto_disable_failing": false,
+    "probe": {
+      "enabled": false,
+      "max_tokens": 1,
+      "timeout": 10
+    }
+  },
+  "channels": [
+    {
+      "id": "web",
+      "kind": "web",
+      "name": "DeepSeek 网页桥接",
+      "priority": 1,
+      "account": {
+        "mobile": "",
+        "password": "",
+        "device_id": "deepseek_to_api",
+        "token": ""
+      },
+      "guard": {
+        "enabled": true,
+        "min_interval": 10.0,
+        "upload_interval": 45.0,
+        "jitter_ratio": 0.25,
+        "max_per_hour": 200,
+        "max_per_day": 800,
+        "risk_cooldown": 300,
+        "prompt_budget": 28000
+      }
+    },
+    {
+      "id": "official",
+      "kind": "official",
+      "name": "官方 DeepSeek API",
+      "priority": 2,
+      "api_key": "sk-REPLACE",
+      "base_url": "https://api.deepseek.com/v1",
+      "timeout": 120
+    },
+    {
+      "id": "mobilework",
+      "kind": "mobilework",
+      "name": "MobileWork 本地代理",
+      "priority": 3,
+      "port_file": "~/.mobilework/model-proxy-port",
+      "timeout": 600,
+      "upstream_api_key": "proxy",
+      "models": {
+        "auto": {
+          "upstream_path": "mw-auto",
+          "upstream_model": "auto",
+          "desc": "MobileWork 自动路由",
+          "context": 196608
+        },
+        "dsv4.1-flash": {
+          "upstream_path": "dsv4.1-flash",
+          "upstream_model": "dsv4.1-flash",
+          "desc": "大上下文快速模型",
+          "context": 389120
+        }
+      }
+    }
+  ],
+  "listen_networks": [
+    "127.0.0.1/32",
+    "::1/128",
+    "100.64.0.0/28"
+  ],
+  "admin_auth": {
+    "username": "admin",
+    "password": "admin"
+  },
+  "reasoning_repair": {
+    "enabled": false
+  }
+}

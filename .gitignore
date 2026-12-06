@@ -1,0 +1,9 @@
+# LLM API Pool 项目：运行时产物与本地配置文件，不入库
+__pycache__/
+*.pyc
+.run/
+logs/
+tray.log
+config.json
+config.json.bak
+.pytest_cache/

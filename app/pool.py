@@ -1,0 +1,406 @@
+"""
+通道池：优先级排序 + 熔断 + 降级
+================================
+- 按 priority 升序排列（1 最高）。
+- 每个通道独立熔断器：连续失败 fail_threshold 次 -> open，冷却 cooldown 秒。
+- 冷却后半开：允许 half_open_probes 个探针请求试探，成功即恢复。
+- auto 模式：从优先级最高的可用通道发起；失败按错误分类决定是否切下一通道。
+- 会话亲和：短时间窗口内同客户端+同模型钉在首选通道，避免多轮工具调用弹跳。
+"""
+import threading
+import time
+
+from base import (
+    Adapter, UpstreamError,
+    UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED, RISK_COOLDOWN, SOFT_ERROR, OK,
+)
+from common import estimate_tokens, SessionAffinity, affinity_key
+from auto_router import AutoRouter
+from dynamic_rank import DYNAMIC_RANKER, build_entry, preferred_pairs_first
+
+OPEN = "open"
+HALF_OPEN = "half_open"
+CLOSED = "closed"
+
+
+class _Breaker:
+    """单通道熔断器。"""
+
+    def __init__(self, fail_threshold=3, cooldown=300, half_open_probes=1):
+        self.fail_threshold = max(1, int(fail_threshold))
+        self.cooldown = max(5, int(cooldown))
+        self.half_open_probes = max(1, int(half_open_probes))
+        self.lock = threading.Lock()
+        self.fails = 0
+        self.open_until = 0.0
+        self.state = CLOSED
+        # 半开探针计数
+        self.probes = 0
+
+    def _roll_over_locked(self):
+        """冷却到期的 OPEN 转 HALF_OPEN（不改探针计数）。调用方持锁。"""
+        if self.state == OPEN and time.time() >= self.open_until:
+            self.state = HALF_OPEN
+            self.probes = 0
+
+    def snapshot(self):
+        with self.lock:
+            self._roll_over_locked()
+            return {
+                "state": self.state,
+                "fails": self.fails,
+                "open_until": self.open_until,
+            }
+
+    def allow(self) -> bool:
+        """当前是否允许请求（熔断 + 半开探针限额）。
+
+        只有真正要发请求的路径才调它：每调一次消耗一个半开探针名额。
+        """
+        with self.lock:
+            now = time.time()
+            self._roll_over_locked()
+            if self.state == CLOSED:
+                return True
+            if self.state == OPEN:
+                return False
+            # HALF_OPEN：只放行有限探针
+            if self.probes < self.half_open_probes:
+                self.probes += 1
+                return True
+            return False
+
+    def peek(self) -> bool:
+        """只读判断当前是否放行，不消耗半开探针名额（候选筛选 / 状态展示用）。
+
+        冷却到期时顺手把 OPEN 转成 HALF_OPEN，否则管理页只看快照会一直显示
+        「熔断中」，等到真正发请求才翻状态。
+        """
+        with self.lock:
+            self._roll_over_locked()
+            if self.state == CLOSED:
+                return True
+            if self.state == OPEN:
+                return False
+            return self.probes < self.half_open_probes
+
+    def record_success(self):
+        with self.lock:
+            self.fails = 0
+            self.probes = 0
+            self.open_until = 0.0
+            self.state = CLOSED
+
+    def record_failure(self):
+        with self.lock:
+            self.fails += 1
+            if self.fails >= self.fail_threshold:
+                self.open_until = time.time() + self.cooldown
+                self.state = OPEN
+
+
+class ChannelPool:
+    """通道集合：按优先级排序并提供统一入口。"""
+
+    def __init__(self, adapters, fail_threshold=3, cooldown=300,
+                 half_open_probes=1, affinity_window=15.0, prefer_official=False,
+                 model_pool=None, auto_router_config=None, health_monitor=None,
+                 model_health=None, dynamic_ranker=None):
+        # 按优先级升序
+        self.adapters = sorted(adapters, key=lambda a: (a.priority, a.cid))
+        # 资源池：模型 -> 提供者顺序（管理页拖动决定）。未在池中的模型沿用通道优先级。
+        self.model_pool = {
+            m.get("id"): m for m in (model_pool or [])
+            if isinstance(m, dict) and m.get("id") and m.get("enabled", True)
+        }
+        # 虚拟 auto 模型：配置缺失时默认关闭（老配置行为不变）
+        self.auto_router = AutoRouter(self, auto_router_config)
+        self.fail_threshold = fail_threshold
+        self.cooldown = cooldown
+        self.half_open_probes = half_open_probes
+        self.prefer_official = prefer_official
+        self._breakers = {a.cid: _Breaker(fail_threshold, cooldown, half_open_probes)
+                          for a in self.adapters}
+        self._affinity = SessionAffinity(affinity_window)
+        self._lock = threading.Lock()
+        # 主动可达性监测（可为 None：未启用/纯单测）。热重载后由 app 层重新挂上。
+        self.health_monitor = health_monitor
+        # 模型级可用性检测：清单下架 / 成功率过低可同步收窄对外模型面。
+        self.model_health = model_health
+        # 动态排序器（可为 None：单测未挂载）。热重载后由 app 层重新挂上。
+        self.dynamic_ranker = dynamic_ranker
+
+    # ---------------------------------------------------------------- 查询
+
+    def by_id(self, cid):
+        for a in self.adapters:
+            if a.cid == cid:
+                return a
+        return None
+
+    # ---- 供应商「对外可用」统一判据：配置启用 且 网络可达 ----
+
+    def is_reachable(self, cid) -> bool:
+        # 账号级风控冷却是硬状态，必须即时生效：不能等 health_monitor 的
+        # 「连续失败 N 次 × 间隔」迟滞，否则重启后的探测窗口里会把已被禁言的
+        # 供应商重新暴露到 /v1/models 并接受请求。
+        a = self.by_id(cid)
+        if a is not None:
+            guard = getattr(a, "guard", None)
+            if guard is not None and callable(getattr(guard, "in_cooldown", None)):
+                if guard.in_cooldown():
+                    return False
+        m = self.health_monitor
+        if m is None or not m.cfg.get("auto_disable", True):
+            return True
+        return not m.is_down(cid)
+
+    def is_usable(self, adapter_or_cid) -> bool:
+        a = adapter_or_cid
+        if isinstance(a, str):
+            a = self.by_id(a)
+        return bool(a and a.enabled and self.is_reachable(a.cid))
+
+    def is_model_usable(self, model, cid) -> bool:
+        """供应商可用 + 模型级检测未判该模型下架/持续失败。"""
+        mh = self.model_health
+        if mh is None:
+            return True
+        return bool(mh.is_model_usable(model, cid))
+
+    def model_capabilities(self, model):
+        """资源池登记的能力集合，至少含 text；兼容旧 multimodal 布尔。"""
+        item = self.model_pool.get(str(model or "").strip()) or {}
+        caps = item.get("capabilities")
+        if isinstance(caps, list) and caps:
+            return set(str(c).strip().lower() for c in caps)
+        return {"text", "image"} if item.get("multimodal") is True else {"text"}
+
+    def model_supports_data_uri_image(self, model):
+        """该模型能否收内联 data URI 图片；缺省 True（兼容老配置）。"""
+        item = self.model_pool.get(str(model or "").strip()) or {}
+        return item.get("image_data_uri", True) is not False
+
+    def health_snapshot(self, cid):
+        m = self.health_monitor
+        return m.snapshot(cid) if m is not None else None
+
+    def reset_breaker(self, cid):
+        b = self._breakers.get(cid)
+        if b is not None:
+            b.record_success()
+
+    def pool_providers_for(self, model):
+        """资源池里该模型**对外可用**的供应商列表；池为空返回 None（兼容模式）。
+
+        池非空但模型未登记时返回空列表——按严格白名单语义，该模型对外不可用。
+        配置里停用或主动检测判定不可达的供应商会被过滤掉：否则裸名会因
+        「登记了但早已停用的供应商」被误判为 ambiguous_model。
+        """
+        if not self.model_pool:
+            return None
+        item = self.model_pool.get((model or "").strip())
+        if not item:
+            return []
+        return [cid for cid in (item.get("providers") or [])
+                if self.is_usable(cid) and self.is_model_usable(model, cid)]
+
+    def is_open(self, cid) -> bool:
+        b = self._breakers.get(cid)
+        return bool(b and b.snapshot()["state"] != CLOSED)
+
+    def available(self, model=None):
+        """按优先级列出当前可用通道（可熔断判断 + 模型能力过滤）。
+
+        这里只调 _Breaker.peek()（只读、不消耗探针）：列候选不等于发请求，
+        真正发请求时 routes 层再调 breaker_allow() 消耗半开名额。若这里用
+        allow()，光是构建链就把 half_open_probes 个名额耗光，真实请求永远
+        被拒，熔断再也不会恢复。冷却到期转 HALF_OPEN 由 peek/snapshot 完成。
+        """
+        # 资源池非空时严格限制在该模型登记的供应商范围内（白名单）
+        allowed = None
+        if self.model_pool and model:
+            item = self.model_pool.get(str(model).strip())
+            if item:
+                allowed = set(item.get("providers") or [])
+            else:
+                allowed = set()  # 池内未登记的模型，没有任何可用通道
+
+        out = []
+        for a in self.adapters:
+            if not self.is_usable(a):
+                continue
+            if allowed is not None and a.cid not in allowed:
+                continue
+            if not self._breakers[a.cid].peek():
+                continue  # OPEN 未到期 / HALF_OPEN 探针已满（只读，不消耗名额）
+            if model is not None and not a.supports_model(model):
+                continue
+            if model is not None and not self.is_model_usable(model, a.cid):
+                continue  # 模型级检测判下架/持续失败（按配置决定是否拦截）
+            out.append(a)
+        return out
+
+    def ordered_for_model(self, model, avail, body=None):
+        """按资源池里的提供者顺序排列候选通道；池中没列的排在后面（通道优先级兜底）。
+
+        开启动态排序后，改用与管理页同一套五层排序（仅作用于这个模型的供应商）。
+        优先模型名单独立于动态开关：命中名单的 (模型, 供应商) 稳定提前。
+        """
+        if not avail:
+            return avail
+        ranker = self.dynamic_ranker
+        if ranker is not None and ranker.enabled:
+            inputs = [build_entry(self, model, a, i, body)
+                      for i, a in enumerate(avail)]
+            ordered, _ = ranker.rank(inputs, scope="model:" + str(model))
+            result = [e["_adapter"] for e in ordered]
+        else:
+            entry = self.model_pool.get((model or "").strip())
+            if not entry:
+                result = list(avail)
+            else:
+                rank = {cid: i for i, cid in enumerate(entry.get("providers") or [])}
+                result = (sorted(avail, key=lambda a: (
+                    rank.get(a.cid, 10 ** 6), a.priority, a.cid)) if rank
+                    else list(avail))
+        if ranker is None:
+            return result
+        try:
+            cfg = ranker.current_config()
+        except Exception:  # noqa: BLE001
+            cfg = {}
+        return [a for _, a in preferred_pairs_first(
+            [(model, a) for a in result], cfg)]
+
+    def tunnel_model(self, model, client_key="", body=None):
+        """auto 模式通道队列：会话亲和优先 + 资源池顺序 + 通道优先级。"""
+        pinned = self._affinity.get(client_key) if client_key else None
+        avail = self.ordered_for_model(model, self.available(model), body)
+        if not avail:
+            return [], None
+        if pinned:
+            p = self.by_id(pinned)
+            if (p and self.is_usable(p)
+                    and self._breakers[p.cid].snapshot()["state"] != OPEN
+                    and p.supports_model(model)):
+                rest = [a for a in avail if a.cid != pinned]
+                return [p] + rest, pinned
+        return avail, None
+
+    # ---------------------------------------------------------------- 决策
+
+    @staticmethod
+    def _decide(exc: UpstreamError):
+        """根据错误分类决定是否切换/熔断。返回 (switch, breaker)。"""
+        if exc.kind in (UPSTREAM_UNAVAILABLE, RISK_COOLDOWN):
+            return True, True
+        if exc.kind == UPSTREAM_REJECTED:
+            return False, False   # 请求问题，切谁都一样
+        if exc.kind == SOFT_ERROR:
+            return True, False    # 软失败：可切下一通道，但不熔断
+        return True, True         # 未知一律按通道故障处理
+
+    def _on_success(self, a: Adapter):
+        self._breakers[a.cid].record_success()
+        # 链上其它已尝试但失败的通道，不重置（保持各自熔断状态）
+
+    def _on_failure(self, a: Adapter, exc: UpstreamError):
+        switch, breaker = self._decide(exc)
+        if breaker:
+            self._breakers[a.cid].record_failure()
+        return switch
+
+    # ---------------------------------------------------------------- 主入口
+
+    def build_chain(self, body: dict, client_ip="") -> dict:
+        """选路：产出「待尝试通道链」（按优先级 + 会话亲和），不发起真实请求。
+
+        - body["pool_channel"] 指定通道：直连（绕过熔断判断，仅校验存在性）
+        - 否则 auto 模式：按优先级/亲和排序的通道队列（已过滤熔断中的通道）
+
+        返回 {"ok": True, "chain": [Adapter...], "via": str, "auto": bool, "key": str,
+              "forced": bool}
+             或 {"ok": False, "error": ..., "error_type": ...}
+        实际调用与熔断记录由调用方（路由层）在链上逐个执行。
+        """
+        model = (body.get("model") or "").strip()
+        key = affinity_key(client_ip, model)
+
+        forced = (body.get("pool_channel") or "").strip()
+        if forced:
+            a = self.by_id(forced)
+            if a is None:
+                return {"ok": False, "error": "未知通道 %r" % forced,
+                        "error_type": "unknown_channel"}
+            if not a.enabled:
+                return {"ok": False, "error": "通道 %r 已停用" % forced,
+                        "error_type": "unknown_channel"}
+            if not self.is_reachable(a.cid):
+                h = self.health_snapshot(a.cid) or {}
+                return {"ok": False,
+                        "error": "通道 %r 网络不可达，已同步停用其下模型%s"
+                                 % (forced, "（%s）" % h.get("detail") if h.get("detail") else ""),
+                        "error_type": "channel_unavailable"}
+            self._affinity.pin(key, a.cid)
+            return {"ok": True, "chain": [a], "via": forced, "auto": False,
+                    "forced": True, "key": key}
+
+        queue, pinned = self.tunnel_model(model, key, body)
+        if not queue:
+            return {"ok": False, "error": "没有可用通道（全部熔断或模型不被支持）",
+                    "error_type": "no_available_channel"}
+        via = pinned if pinned else queue[0].cid
+        return {"ok": True, "chain": queue, "via": via, "auto": True,
+                "forced": False, "key": key}
+
+    def breaker_allow(self, cid) -> bool:
+        """对应通道当前是否放行（半开源会限流探针次数）。"""
+        b = self._breakers.get(cid)
+        return b.allow() if b else True
+
+    def pin_key(self, key, cid):
+        """会话亲和钉住：key -> 通道 cid（由路由层在通道成功时调用）。"""
+        self._affinity.pin(key, cid)
+
+    def record_success(self, a: Adapter):
+        self._on_success(a)
+
+    def record_failure(self, a: Adapter, exc) -> bool:
+        """记录失败并返回「是否应继续切下一通道」。"""
+        return self._on_failure(a, exc)
+
+    # ---------------------------------------------------------------- 状态
+
+    def snapshot(self):
+        by_id = {a.cid: a for a in self.adapters}
+
+        def _health(a):
+            # 管理页每 3 秒轮询一次：网络型供应商用监测器的缓存结果，
+            # 避免每次概览都做一轮 TCP 连接；web 的 health() 是纯本地判断，实时取。
+            hc = self.health_snapshot(a.cid)
+            if hc and hc.get("last_check") and a.kind != "web":
+                return {"ok": bool(hc.get("ok")), "detail": hc.get("detail") or ""}
+            return a.health()
+
+        return {
+            "adapters": [
+                {
+                    "cid": a.cid, "name": a.name, "kind": a.kind,
+                    "priority": a.priority, "enabled": a.enabled,
+                    "models": [m.get("id") for m in a.list_models()],
+                    "stats": a.stats(),
+                    "breaker": self._breakers[a.cid].snapshot(),
+                    "health": _health(a),
+                    "reachable": self.is_reachable(a.cid),
+                    "usable": self.is_usable(a),
+                    "reachability": self.health_snapshot(a.cid),
+                }
+                for a in self.adapters
+            ],
+            "prefer_official": self.prefer_official,
+            "affinity_window": self._affinity.window,
+            "health_check": self.health_monitor.describe() if self.health_monitor else None,
+            "model_health": self.model_health.describe() if self.model_health else None,
+            "auto_router": self.auto_router.describe(),
+        }

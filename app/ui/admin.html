@@ -1,0 +1,2348 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LLM API Pool 管理面板</title>
+<link rel="icon" type="image/x-icon" href="/admin/favicon.ico">
+<style>
+  :root {
+    --bg:#f5f6f8; --card:#fff; --text:#1f2329; --muted:#8a9099;
+    --border:#e5e7eb; --primary:#2563eb; --green:#16a34a;
+    --red:#dc2626; --amber:#d97706; --shadow:0 1px 3px rgba(0,0,0,.06);
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--text); font-size:14px; line-height:1.5; }
+  .wrap { max-width:1180px; margin:0 auto; padding:24px 20px 60px; }
+  header { display:flex; align-items:center; justify-content:space-between; margin-bottom:20px; }
+  h1 { font-size:20px; font-weight:600; }
+  h1 span { color:var(--muted); font-size:13px; font-weight:400; margin-left:10px; }
+  .tabs { display:flex; gap:4px; border-bottom:1px solid var(--border); margin-bottom:20px;
+          position:sticky; top:0; z-index:30; background:var(--bg);
+          padding-top:6px; margin-top:-6px; box-shadow:0 3px 8px rgba(0,0,0,.05); }
+  .tab { padding:9px 18px; cursor:pointer; border-bottom:2px solid transparent;
+         color:var(--muted); font-weight:500; transition:.15s; }
+  .tab:hover { color:var(--text); }
+  .tab.active { color:var(--primary); border-bottom-color:var(--primary); }
+  .tab-save { margin-left:auto; align-self:center; }
+  .page { display:none; }
+  .page.active { display:block; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px;
+          padding:18px; box-shadow:var(--shadow); margin-bottom:16px; }
+  .stat-label { color:var(--muted); font-size:12px; margin-bottom:6px; }
+  .stat-value { font-size:26px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .stat-sub { color:var(--muted); font-size:12px; margin-top:4px; }
+  .badge { display:inline-block; padding:2px 9px; border-radius:20px; font-size:12px; font-weight:500; }
+  .badge.ok { background:#dcfce7; color:var(--green); }
+  .badge.warn { background:#fef3c7; color:var(--amber); }
+  .badge.err { background:#fee2e2; color:var(--red); }
+  .badge.info { background:#dbeafe; color:var(--primary); }
+  .cap { display:inline-block; padding:1px 6px; margin-right:3px; border-radius:4px;
+         font-size:11px; line-height:18px; white-space:nowrap; vertical-align:middle; }
+  .row-caps, .row-providers, .overview-caps { display:inline-flex; align-items:center; }
+  .row-caps { gap:3px; }
+  .row-caps .cap { margin-right:0; }
+  .overview-caps { margin-left:8px; gap:3px; }
+  .overview-caps .cap { margin-right:0; }
+  .pool-item .row-label { color:var(--muted); font-size:12px; line-height:20px;
+                          white-space:nowrap; }
+  .overview-table td { vertical-align:middle; }
+  .cap-text { background:#eef2f7; color:#64748b; }
+  .cap-image { background:#dbeafe; color:#1d4ed8; }
+  .cap-audio { background:#ede9fe; color:#6d28d9; }
+  .cap-video { background:#ffedd5; color:#c2410c; }
+  .latency-tag { display:inline-block; padding:1px 6px; border-radius:4px; font-size:11px;
+                 line-height:18px; white-space:nowrap; vertical-align:middle;
+                 background:#f1f5f9; color:#475569; }
+  .metric { display:inline-block; padding:1px 6px; margin-right:4px; border-radius:4px;
+            font-size:11px; line-height:18px; white-space:nowrap; vertical-align:middle;
+            background:#f1f5f9; color:#475569; }
+  .metric.good { background:#dcfce7; color:var(--green); }
+  .metric.warn { background:#fef3c7; color:var(--amber); }
+  .metric.bad { background:#fee2e2; color:var(--red); }
+  .section-title { font-size:15px; font-weight:600; margin:22px 0 12px; }
+  .section-title:first-child { margin-top:0; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; background:#fafbfc; white-space:nowrap; }
+  tr:last-child td { border-bottom:none; }
+  .mono { font-family:"Cascadia Code",Consolas,monospace; font-size:12px; }
+  label { display:block; font-weight:500; margin-bottom:6px; font-size:13px; }
+  .field { margin-bottom:14px; }
+  .field .hint { color:var(--muted); font-size:12px; margin-top:4px; }
+  .fields-2 { display:grid; grid-template-columns:1fr 1fr; gap:0 16px; }
+  .fields-3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:0 16px; }
+  input[type=text], input[type=password], input[type=number], select {
+    width:100%; padding:8px 12px; border:1px solid var(--border); border-radius:7px;
+    font-size:13px; font-family:inherit; background:#fff; }
+  input:focus, select:focus { outline:none; border-color:var(--primary); }
+  button { padding:8px 16px; border:none; border-radius:7px; cursor:pointer;
+           font-size:13px; font-weight:500; font-family:inherit; }
+  .btn-primary { background:var(--primary); color:#fff; }
+  .btn-primary:hover { background:#1d4ed8; }
+  .btn-ghost { background:#f0f1f3; color:var(--text); }
+  .btn-ghost:hover { background:#e5e7eb; }
+  .btn-danger { background:#fee2e2; color:var(--red); }
+  .btn-danger:hover { background:#fecaca; }
+  .btn-sm { padding:4px 10px; font-size:12px; }
+  .btn-row { display:flex; gap:10px; align-items:center; margin-top:8px; flex-wrap:wrap; }
+  .log-box { background:#1e1e1e; color:#d4d4d4; border-radius:8px; padding:14px;
+             height:480px; overflow-y:auto; font-family:Consolas,monospace; font-size:12px;
+             line-height:1.7; white-space:pre-wrap; word-break:break-all; }
+  .log-box .warn { color:#dcdcaa; }
+  .log-box .error { color:#f48771; }
+  .log-box .info { color:#9cdcfe; }
+  .toolbar { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; flex-wrap:wrap; gap:8px; }
+  .toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%);
+           background:#1f2329; color:#fff; padding:10px 20px; border-radius:8px;
+           font-size:13px; opacity:0; transition:opacity .25s; pointer-events:none; z-index:99;
+           max-width:80vw; }
+  .toast.show { opacity:1; }
+  .toast.err { background:#7f1d1d; }
+  .empty { color:var(--muted); text-align:center; padding:24px; }
+  .ch-row { display:flex; gap:6px; }
+  .ch-row button { flex-shrink:0; }
+  .errbox { background:#fff5f5; border:1px solid #fecaca; color:var(--red);
+            border-radius:7px; padding:10px 14px; margin-bottom:12px; font-size:13px; white-space:pre-wrap; }
+  .okbox { background:#f0fdf4; border:1px solid #bbf7d0; color:var(--green);
+           border-radius:7px; padding:10px 14px; margin-bottom:12px; font-size:13px; white-space:pre-wrap; }
+  .ch-empty { color:var(--muted); font-size:13px; padding:6px 0; }
+  details summary { cursor:pointer; font-weight:500; font-size:13px; color:var(--primary); padding:4px 0; }
+  .kv th { width:150px; }
+  .switch { display:flex; align-items:center; gap:8px; font-weight:400; font-size:13px; }
+  .switch input { width:auto; }
+  .builtin-tag { color:var(--primary); font-size:11px; margin-left:6px; }
+  .pool-item { display:flex; align-items:center; gap:10px; padding:9px 10px;
+               border:1px solid var(--border); border-radius:8px; margin-bottom:8px;
+               background:#fff; }
+  .pool-item.dragging { opacity:.4; }
+  .pool-item.dragover { border-color:var(--primary); background:#eff6ff; }
+  .pool-item .drag-handle { cursor:grab; color:var(--muted); user-select:none; font-size:16px; }
+  .pool-item .pool-id { font-weight:600; min-width:150px; }
+  .chip { display:inline-flex; align-items:center; gap:4px; background:#eff6ff; color:var(--primary);
+          border-radius:20px; padding:2px 8px; font-size:12px; margin-right:5px; }
+  .chip button { padding:0 2px; background:none; color:inherit; font-size:14px; line-height:1; }
+  .chip.st-ok { background:#dcfce7; color:var(--green); }
+  .chip.st-disabled { background:#f1f5f9; color:var(--muted); }
+  .chip.st-cooling, .chip.st-open { background:#fee2e2; color:var(--red); }
+  .chip.st-half_open, .chip.st-unreachable, .chip.st-unknown {
+    background:#fef3c7; color:var(--amber); }
+  .chip .st-note { opacity:.85; font-size:11px; }
+  .probe-table td:first-child { width:34px; text-align:center; }
+  .probe-table input[type=checkbox] { width:auto; }
+  #login-mask { position:fixed; inset:0; z-index:999; background:rgba(15,23,42,.55);
+    display:flex; align-items:center; justify-content:center; }
+  #login-mask .login-card { background:#fff; border-radius:14px; padding:28px 32px;
+    width:340px; box-shadow:0 18px 50px rgba(0,0,0,.22); }
+  #login-mask h2 { margin:0 0 6px; font-size:20px; }
+  #login-mask p { margin:0 0 18px; color:var(--muted); font-size:13px; }
+  #login-mask input { width:100%; margin-bottom:10px; }
+  #login-mask button { width:100%; }
+  #login-err { color:var(--red); font-size:12px; min-height:18px; margin-bottom:6px; }
+  #confirm-mask { position:fixed; inset:0; z-index:1000; background:rgba(15,23,42,.5);
+    display:none; align-items:center; justify-content:center; padding:16px; }
+  #confirm-mask.show { display:flex; }
+  #confirm-mask .confirm-card { background:#fff; border-radius:12px; padding:22px 24px;
+    width:min(420px, 100%); box-shadow:0 18px 50px rgba(0,0,0,.22); }
+  #confirm-mask h3 { font-size:16px; margin-bottom:10px; }
+  #confirm-mask .confirm-msg { color:var(--muted); font-size:13px; line-height:1.7;
+    white-space:pre-line; }
+  #confirm-mask .confirm-actions { display:flex; justify-content:flex-end;
+    gap:8px; margin-top:20px; }
+  #confirm-mask .confirm-actions button { min-width:76px; }
+</style>
+</head>
+<body>
+<div id="login-mask">
+  <form class="login-card" onsubmit="doLogin(event)">
+    <h2>管理面板登录</h2>
+    <p>初始账号 admin / admin，登录后可在配置页修改</p>
+    <input type="text" id="login-user" value="admin" autocomplete="username" placeholder="用户名">
+    <input type="password" id="login-pwd" autocomplete="current-password" placeholder="密码" autofocus>
+    <div id="login-err"></div>
+    <button class="btn-primary" type="submit">登录</button>
+  </form>
+</div>
+<div id="confirm-mask" onclick="if(event.target === this) closeConfirm(false)">
+  <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <h3 id="confirm-title"></h3>
+    <div id="confirm-msg" class="confirm-msg"></div>
+    <div class="confirm-actions">
+      <button class="btn-ghost" id="confirm-cancel" type="button" onclick="closeConfirm(false)">取消</button>
+      <button class="btn-primary" id="confirm-ok" type="button" onclick="closeConfirm(true)">确定</button>
+    </div>
+  </div>
+</div>
+<div class="wrap">
+  <header>
+    <h1>LLM API Pool <span>统一聚合中转 · 管理面板</span></h1>
+    <span style="display:flex;gap:8px;align-items:center">
+      <span id="hdr-user" class="badge info" style="display:none"></span>
+      <button class="btn-ghost btn-sm" id="btn-logout" style="display:none" onclick="doLogout()">退出登录</button>
+      <span id="hdr-status" class="badge info">连接中...</span>
+    </span>
+  </header>
+
+  <div class="tabs">
+    <div class="tab active" data-page="overview">总览</div>
+    <div class="tab" data-page="recent">请求历史</div>
+    <div class="tab" data-page="basic">基础设置</div>
+    <div class="tab" data-page="providers">供应商</div>
+    <div class="tab" data-page="pool">资源池</div>
+    <div class="tab" data-page="logs">日志</div>
+    <button class="btn-primary btn-sm tab-save" onclick="saveAll()">保存全部配置</button>
+  </div>
+  <div id="cfg-msg-box"></div>
+
+  <!-- ============ 总览 ============ -->
+  <div class="page active" id="page-overview">
+    <div class="toolbar">
+      <div class="btn-row" style="margin:0">
+        <button class="btn-ghost" onclick="loadOverview()">刷新</button>
+        <button class="btn-ghost" onclick="postAct('/admin/api/guard/clear','已解除所有 web 供应商风控标记')">解除 web 风控</button>
+        <button class="btn-ghost" onclick="postAct('/admin/api/breaker/reset','已复位所有熔断器')">复位熔断器</button>
+        <button class="btn-ghost" onclick="postAct('/admin/api/affinity/clear','已清空会话亲和')">清空会话亲和</button>
+        <button class="btn-ghost" onclick="resetAllStats()">重置统计</button>
+        <button class="btn-ghost" onclick="runHealthCheck()">立即检测供应商</button>
+      </div>
+      <span style="color:var(--muted);font-size:12px" id="lastUpdated"></span>
+    </div>
+
+    <div class="grid" id="stat-cards"></div>
+
+    <div class="section-title">模型资源池 <span style="color:var(--muted);font-weight:400;font-size:12px">（/v1/models 的白名单）</span></div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <table class="overview-table">
+        <thead><tr>
+          <th>顺序</th><th>模型 ID</th><th>供应商 / 能力（按池内顺序）</th><th>模型检测</th><th>状态</th>
+        </tr></thead>
+        <tbody id="pool-overview-body"></tbody>
+      </table>
+    </div>
+
+    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>模型 Token 用量
+        <span style="color:var(--muted);font-weight:400;font-size:12px"
+              title="按真实模型 + 供应商归集；明细从升级重启后开始累计，历史总量仍见上方「累计 Token」卡片">（按真实模型 + 供应商 · 明细自升级后起算）</span>
+      </span>
+    </div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <table>
+        <thead><tr>
+          <th>模型</th><th>供应商</th><th>Prompt</th><th>完成</th><th>合计</th><th>占累计</th><th>最近区间</th>
+        </tr></thead>
+        <tbody id="token-by-model-body"><tr><td colspan="7" class="empty">加载中...</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="section-title">供应商状态</div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <table id="ch-table">
+        <thead><tr>
+          <th>供应商</th><th>类型</th><th>优先级</th><th>对外可用</th><th>熔断器</th><th>可达性检测</th>
+          <th title="供应商域名连通探测的存活率，不消耗 token；与资源池表的「模型可用」是两套独立指标">可达性</th><th>调用</th><th>成功率</th><th>响应时长</th><th>最近错误</th>
+        </tr></thead>
+        <tbody><tr><td colspan="10" class="empty">加载中...</td></tr></tbody>
+      </table>
+    </div>
+
+  </div>
+
+  <!-- ============ 请求历史（最近 200 条，分页 20 条/页） ============ -->
+  <div class="page" id="page-recent">
+    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>请求历史 <span style="color:var(--muted);font-weight:400;font-size:12px">（最近 200 条 · 20 条/页 · 最新在前）</span></span>
+      <select id="recent-caller-filter" onchange="onRecentFilterChange()"
+              style="width:auto;margin-left:auto;padding:4px 8px;font-size:12px"
+              title="按来源程序筛选"><option value="">全部来源</option></select>
+      <button class="btn-ghost btn-sm" onclick="loadRecent()">刷新</button>
+      <span id="recentUpdated" style="color:var(--muted);font-size:12px;font-weight:400"></span>
+    </div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <table>
+        <thead><tr><th>时间</th><th>来源程序</th><th>供应商</th><th>状态</th><th>模型</th><th>模态</th><th>跳过原因</th><th>Prompt</th><th>完成</th><th>耗时</th><th>错误</th></tr></thead>
+        <tbody id="recent-body"></tbody>
+      </table>
+      <div id="recent-pager" style="display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;padding:10px;border-top:1px solid var(--border)"></div>
+    </div>
+  </div>
+
+  <!-- ============ 基础设置 ============ -->
+  <div class="page" id="page-basic">
+    <div class="card">
+      <div class="section-title">全局设置</div>
+      <div class="fields-3">
+        <div class="field">
+          <label>客户端 API Key（逗号分隔）</label>
+          <input type="text" id="cfg-keys" placeholder="sk-local-pool, ...">
+          <div class="hint">Agent 调用 /v1 接口用；留空=不要求鉴权</div>
+        </div>
+        <div class="field">
+          <label>require_key</label>
+          <select id="cfg-require-key">
+            <option value="true">要求 API Key</option>
+            <option value="false">不要求</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>允许访问的网段（CIDR，逗号分隔）</label>
+          <input type="text" id="cfg-networks" placeholder="127.0.0.1/32, 100.64.0.0/28">
+          <div class="hint">仅这些来源可访问服务；管理页还需要登录</div>
+        </div>
+        <div class="field">
+          <label>对外暴露前缀（兼容保留，现由网段白名单管控）</label>
+          <input type="text" id="cfg-pfx" placeholder="/v1/, /healthz">
+        </div>
+        <div class="field">
+          <label>管理页用户名</label>
+          <input type="text" id="cfg-admin-user" placeholder="admin">
+        </div>
+        <div class="field">
+          <label>管理页密码（留空沿用旧密码）</label>
+          <input type="password" id="cfg-admin-pwd" placeholder="留空不修改">
+        </div>
+      </div>
+      <div class="fields-3">
+        <div class="field">
+          <label>熔断阈值（连续失败次数）</label>
+          <input type="number" id="cfg-fail-threshold" min="1">
+        </div>
+        <div class="field">
+          <label>熔断冷却（秒）</label>
+          <input type="number" id="cfg-cooldown" min="5">
+        </div>
+        <div class="field">
+          <label>半开探针数</label>
+          <input type="number" id="cfg-half-open" min="1">
+        </div>
+        <div class="field">
+          <label>会话亲和窗口（秒）</label>
+          <input type="number" id="cfg-affinity" min="0" step="1">
+        </div>
+        <div class="field">
+          <label>偏好官方 API</label>
+          <select id="cfg-prefer-official">
+            <option value="false">否（纯优先级）</option>
+            <option value="true">是</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>监听地址 host:port</label>
+          <input type="text" id="cfg-hostport" placeholder="127.0.0.1:8090">
+          <div class="hint">此两项变更需重启进程生效</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">虚拟自动模型（不绑定供应商）</div>
+      <p class="hint" style="margin-bottom:12px">
+        客户端选择这个模型时，服务端按下面策略从资源池挑真实模型；候选失败会自动熔断轮换到下一个。
+        它是逻辑模型，不属于任何供应商，不能与池内真实模型重名。
+      </p>
+      <div class="fields-3">
+        <div class="field">
+          <label>启用虚拟模型</label>
+          <select id="cfg-auto-enabled">
+            <option value="true">启用</option>
+            <option value="false">停用</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>对外模型 ID</label>
+          <input type="text" id="cfg-auto-id" placeholder="auto-router">
+        </div>
+        <div class="field">
+          <label>选择策略</label>
+          <select id="cfg-auto-strategy">
+            <option value="priority">priority（资源池优先级 + 熔断轮换）</option>
+            <option value="round_robin">round_robin（轮流从资源池选）</option>
+            <option value="best">best（成功率 / 延迟最佳优先）</option>
+            <option value="random">random（随机起点 + 轮换）</option>
+            <option value="dynamic">dynamic（动态分层选路，等同开启动态排序）</option>
+          </select>
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label>轮换计数范围（round_robin 用）</label>
+          <select id="cfg-auto-scope">
+            <option value="client">client（每个客户端各自轮换）</option>
+            <option value="global">global（所有请求统一轮换）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>候选模型（可选，逗号分隔）</label>
+          <input type="text" id="cfg-auto-candidates" placeholder="deepseek-chat@web, deepseek-flash@official">
+          <div class="hint">格式 模型@供应商；留空=自动使用资源池全部模型（按池内顺序）</div>
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label>会话亲和窗口（分钟）</label>
+          <input type="number" id="cfg-auto-affinity" min="0" max="1440" step="1" value="10">
+          <div class="hint">同一会话钉住上次成功的（模型，供应商）；只有故障/下架/模态不匹配才换。0 = 关闭亲和</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">供应商可达性检测</div>
+      <p class="hint" style="margin-bottom:12px">
+        后台定时检测每个供应商是否可达（轻量端口/TCP 探测，不打对话接口，不产生费用）。
+        连续失败达阈值即判定不可达，其下模型同步从 /v1/models 和路由中移除；连续成功达阈值后自动恢复。
+        检测耗时也会记录下来供观察连接速度；模型的生成质量/速度仍按真实调用的成功率与平均延迟统计。
+      </p>
+      <div class="fields-3">
+        <div class="field">
+          <label>启用定时检测</label>
+          <select id="cfg-hc-enabled">
+            <option value="true">启用</option>
+            <option value="false">停用</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>检测间隔（秒，最小 10）</label>
+          <input type="number" id="cfg-hc-interval" min="10" step="1">
+        </div>
+        <div class="field">
+          <label>连续失败几次判定不可达</label>
+          <input type="number" id="cfg-hc-fail" min="1" step="1">
+        </div>
+        <div class="field">
+          <label>连续成功几次恢复可达</label>
+          <input type="number" id="cfg-hc-ok" min="1" step="1">
+        </div>
+        <div class="field">
+          <label>不可达时停用其下模型</label>
+          <select id="cfg-hc-auto-disable">
+            <option value="true">是（推荐）</option>
+            <option value="false">否（仅记录不拦截）</option>
+          </select>
+          <div class="hint">关掉后仍会检测并记录，但不影响对外服务</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">模型可用性检测（清单核对 + 真实调用）</div>
+      <p class="hint" style="margin-bottom:12px">
+        定期核对上游 /models 清单，模型被下架即从对外列表移除；同时按模型统计真实调用成功率。
+        这两项都不产生 token 费用。极低成功率的模型默认只告警不拦截。
+        极小探测会真发 chat 请求花钱、且可能触发风控，默认关闭，且永不探测 web 通道；
+        开启后探测失败的模型会被拦截，避免显示正常却调不通。
+      </p>
+      <div class="fields-3">
+        <div class="field">
+          <label>启用模型检测</label>
+          <select id="cfg-mh-enabled">
+            <option value="true">启用</option>
+            <option value="false">停用</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>检测间隔（秒，最小 30）</label>
+          <input type="number" id="cfg-mh-interval" min="30" step="1">
+        </div>
+        <div class="field">
+          <label>上游清单核对</label>
+          <select id="cfg-mh-catalog">
+            <option value="true">启用（推荐）</option>
+            <option value="false">停用</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>成功率最少样本数</label>
+          <input type="number" id="cfg-mh-min-calls" min="1" step="1">
+          <div class="hint">少于此数不判失败，避免个别抖动</div>
+        </div>
+        <div class="field">
+          <label>成功率下限（0~1）</label>
+          <input type="number" id="cfg-mh-min-rate" min="0" max="1" step="0.05">
+        </div>
+        <div class="field">
+          <label>清单确认下架则停用</label>
+          <select id="cfg-mh-auto-missing">
+            <option value="true">是（推荐）</option>
+            <option value="false">否（仅告警）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>成功率低也停用</label>
+          <select id="cfg-mh-auto-failing">
+            <option value="false">否（默认只告警）</option>
+            <option value="true">是</option>
+          </select>
+        </div>
+      </div>
+      <details>
+        <summary>极小探测（默认关闭，会产生 token 费用）</summary>
+        <div class="fields-3" style="margin-top:10px">
+          <div class="field">
+            <label>启用极小探测</label>
+            <select id="cfg-mh-probe-enabled">
+              <option value="false">关闭（推荐）</option>
+              <option value="true">开启</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>max_tokens</label>
+            <input type="number" id="cfg-mh-probe-tokens" min="1" step="1">
+          </div>
+          <div class="field">
+            <label>超时（秒）</label>
+            <input type="number" id="cfg-mh-probe-timeout" min="1" step="1">
+          </div>
+        </div>
+        <div class="hint">对没有真实调用样本的模型发一次极小 chat：清单里存在也会探，避免「列得出但上游没人服务」的假正常；web 风控通道永不探测。</div>
+      </details>
+      <div class="btn-row">
+        <button class="btn-ghost" onclick="checkModelHealth()">立即检测模型</button>
+        <span id="mh-check-msg" style="color:var(--muted);font-size:12px"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">动态排序（运行时选路）</div>
+      <p class="hint" style="margin-bottom:12px">
+        开启后，资源池顺序不再固定：每次选路按「硬门槛 → 模态匹配 → 优先模型 → 健康度档 → 响应耗时档」分层挑候选。
+        顺序只在内存里算，不改写手工配置；关掉立即回到手工顺序（优先模型除外，它始终生效）。管理页资源池的「动态调整」视图与真实选路用同一套算法。
+        指标取最近窗口的样本；领先不足 20% 不换位，静默时段冻结排序，冷启动模型按请求数轮流给机会。
+      </p>
+      <div class="fields-3">
+        <div class="field">
+          <label>启用动态排序</label>
+          <select id="cfg-dyn-enabled">
+            <option value="false">关闭（默认，按手工顺序）</option>
+            <option value="true">启用</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>指标窗口（分钟）</label>
+          <input type="number" id="cfg-dyn-window" min="1" max="720" step="1">
+        </div>
+        <div class="field">
+          <label>重排冷却（秒）</label>
+          <input type="number" id="cfg-dyn-cooldown" min="0" step="30">
+          <div class="hint">冷却期内沿用上轮顺序，避免指标抖动来回洗牌</div>
+        </div>
+        <div class="field">
+          <label>健康度高档（%）</label>
+          <input type="number" id="cfg-dyn-high" min="1" max="100" step="1">
+        </div>
+        <div class="field">
+          <label>健康度低档（%）</label>
+          <input type="number" id="cfg-dyn-low" min="0" max="99" step="1">
+        </div>
+        <div class="field">
+          <label>速度领先阈值（比例）</label>
+          <input type="number" id="cfg-dyn-lead" min="0" max="2" step="0.05">
+          <div class="hint">0.2 表示快 20% 才换到更前的档</div>
+        </div>
+        <div class="field">
+          <label>观察档轮转（每 N 次请求）</label>
+          <input type="number" id="cfg-dyn-observation" min="1" step="1">
+        </div>
+        <div class="field">
+          <label>安静时段冻结排序</label>
+          <select id="cfg-dyn-quiet-freeze">
+            <option value="true">是（推荐）</option>
+            <option value="false">否</option>
+          </select>
+        </div>
+        <div class="field" style="grid-column:1/-1">
+          <label>优先模型（买了套餐要优先用完的）</label>
+          <input type="text" id="cfg-dyn-preferred" placeholder="MiniMax-M3@minimax, 模型B">
+          <div class="hint">逗号分隔，写「模型」或「模型@供应商」。命中后只要供应商在线、模型在架、能力满足，就直接排最前——不再比健康度和速度。关闭动态排序也生效；同会话粘滞期间若钉住的不是优先模型，会让位给优先模型。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">安静时段（主动检测不打扰）</div>
+      <p class="hint" style="margin-bottom:12px">
+        时段内供应商可达性探测、模型清单核对与极小探测整轮跳过：不发请求、不改状态、不累计健康度与响应时长。
+        真实客户端调用属于业务流量，照常计入统计。设置保存后即时生效，不用重启。
+      </p>
+      <div class="fields-2">
+        <div class="field">
+          <label>启用安静时段</label>
+          <select id="cfg-quiet-enabled">
+            <option value="false">关闭（默认）</option>
+            <option value="true">启用</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>时段（HH:MM-HH:MM，多个用逗号分隔）</label>
+          <input type="text" id="cfg-quiet-ranges" placeholder="23:00-07:00">
+          <div class="hint">支持跨天，如 23:00-07:00；格式错误会拒绝保存</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">DeepSeek 思考字段回传补齐</div>
+      <p class="hint" style="margin-bottom:12px">
+        DeepSeek thinking 模式要求历史 assistant 消息回传 reasoning_content。客户端若漏带该字段会 400；
+        打开后转发前自动补空串，不改变语义，热重载即时生效。
+      </p>
+      <div class="fields-2">
+        <div class="field">
+          <label>启用补齐</label>
+          <select id="cfg-rr-enabled">
+            <option value="false">关闭</option>
+            <option value="true">启用（推荐）</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">保存配置</div>
+      <p class="hint" style="margin-bottom:12px">
+        修改仅在点击「保存全部配置」后写入磁盘。密钥字段留空表示沿用已保存值，页面上的掩码不会被覆盖。
+        保存后供应商/熔断参数即时生效；host/port 变更需重启进程。
+      </p>
+      <div class="btn-row">
+        <button class="btn-primary" onclick="saveAll()">保存全部配置</button>
+        <button class="btn-ghost" onclick="loadConfig()">重新载入</button>
+        <span id="cfg-save-msg" style="color:var(--muted);font-size:12px"></span>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- ============ 供应商 ============ -->
+  <div class="page" id="page-providers">
+    <div class="card">
+      <div class="section-title">供应商列表</div>
+      <p class="hint" style="margin-bottom:12px">
+        勾选框直接控制启用；改动进草稿，点底部「保存全部配置」生效。
+        供应商优先级由配置固定，模型顺序请在下方「资源池」中调整；内置供应商可改名，但不能删除或改类型。
+        可达性 = 域名连通探测存活次数 / 探测总次数（不消耗 token），与资源池表的「模型可用」是两套独立指标；响应时长优先真实调用平均，无样本时用探测连接耗时。
+      </p>
+      <div style="margin-bottom:12px">
+        <button class="btn-primary" onclick="newChannel()">+ 添加供应商</button>
+      </div>
+      <table>
+        <thead><tr>
+          <th>ID</th><th>名称</th><th>类型</th><th>优先级（固定）</th><th>启用</th><th>模型</th>
+          <th title="供应商域名连通探测的存活率，不消耗 token；与资源池表的「模型可用」是两套独立指标">可达性</th><th>响应时长</th><th>操作</th>
+        </tr></thead>
+        <tbody id="ch-list-body"></tbody>
+      </table>
+      <div class="ch-empty" id="ch-list-empty" style="display:none">暂无供应商，点击「+ 添加供应商」创建。</div>
+    </div>
+
+    <div class="card" id="ch-editor" style="display:none">
+      <div class="section-title" id="ch-editor-title">编辑供应商</div>
+      <div class="fields-2">
+        <div class="field">
+          <label>供应商 ID（唯一，字母/数字/下划线/中划线）</label>
+          <input type="text" id="in-cid" placeholder="e.g. deepseek-web-2">
+        </div>
+        <div class="field">
+          <label>显示名称</label>
+          <input type="text" id="in-name" placeholder="e.g. DeepSeek 网页桥接 2">
+        </div>
+        <div class="field">
+          <label>类型</label>
+          <select id="in-kind" onchange="kindChanged()">
+            <option value="web">web（DeepSeek 网页桥接）</option>
+            <option value="official">official（官方 API）</option>
+            <option value="mobilework">mobilework（本地代理）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>超时（秒）</label>
+          <input type="number" id="in-timeout" min="1" step="1">
+        </div>
+      </div>
+      <p class="hint" style="margin-bottom:14px">启用状态请在上方供应商列表直接调整；模型顺序请在资源池中调整。</p>
+
+      <!-- web 专属 -->
+      <div id="kind-web" style="display:none">
+        <div class="section-title">网页账号</div>
+        <div class="fields-2">
+          <div class="field">
+            <label>手机号</label>
+            <input type="text" id="in-mobile" placeholder="139xxxxxxxx">
+          </div>
+          <div class="field">
+            <label>邮箱（与手机号二选一）</label>
+            <input type="text" id="in-email" placeholder="user@example.com">
+          </div>
+          <div class="field">
+            <label>密码 <span style="color:var(--muted);font-weight:400">（留空=沿用已保存值）</span></label>
+            <input type="password" id="in-password" placeholder="••••••••">
+          </div>
+          <div class="field">
+            <label>token <span style="color:var(--muted);font-weight:400">（留空=沿用）</span></label>
+            <input type="password" id="in-token" placeholder="••••••••">
+          </div>
+          <div class="field">
+            <label>device_id <span style="color:var(--muted);font-weight:400">（留空=沿用）</span></label>
+            <input type="password" id="in-device" placeholder="••••••••">
+          </div>
+        </div>
+        <details>
+          <summary>风控保护设置（默认已足够）</summary>
+          <div class="fields-3" style="margin-top:10px">
+            <div class="field switch">
+              <input type="checkbox" id="in-guard-enabled" checked> 启用风控保护
+            </div>
+            <div class="field">
+              <label>最小间隔（秒）</label>
+              <input type="number" id="in-guard-min" min="0" step="0.5">
+            </div>
+            <div class="field">
+              <label>图片间隔（秒）</label>
+              <input type="number" id="in-guard-upload" min="0" step="0.5">
+            </div>
+            <div class="field">
+              <label>抖动比例</label>
+              <input type="number" id="in-guard-jitter" min="0" max="1" step="0.05">
+            </div>
+            <div class="field">
+              <label>封禁冷却（秒）</label>
+              <input type="number" id="in-guard-risk" min="0" step="1">
+            </div>
+            <div class="field">
+              <label>每小时间隔上限（次）</label>
+              <input type="number" id="in-guard-hour" min="0">
+            </div>
+            <div class="field">
+              <label>每天上限（次）</label>
+              <input type="number" id="in-guard-day" min="0">
+            </div>
+            <div class="field">
+              <label>prompt 预算（tokens）</label>
+              <input type="number" id="in-guard-budget" min="0">
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- official 专属 -->
+      <div id="kind-official" style="display:none">
+        <div class="section-title">官方 API</div>
+        <div class="fields-2">
+          <div class="field">
+            <label>API Key <span style="color:var(--muted);font-weight:400">（留空=沿用已保存值）</span></label>
+            <input type="password" id="in-api-key" placeholder="sk-xxxxxxxxxxxxxxxx">
+          </div>
+          <div class="field">
+            <label>Base URL</label>
+            <input type="text" id="in-base-url" placeholder="https://api.deepseek.com/v1">
+          </div>
+        </div>
+      </div>
+
+      <!-- mobilework 专属 -->
+      <div id="kind-mobilework" style="display:none">
+        <div class="section-title">MobileWork 本地代理</div>
+        <div class="fields-2">
+          <div class="field">
+            <label>端口文件</label>
+            <input type="text" id="in-port-file" placeholder="~/.mobilework/model-proxy-port">
+          </div>
+          <div class="field">
+            <label>上游 API Key</label>
+            <input type="text" id="in-upstream-key" placeholder="proxy">
+          </div>
+        </div>
+        <div class="hint">模型表沿用已保存配置；若为新供应商将使用默认模型（auto / coding / dsv4.1-flash）。</div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn-primary" onclick="saveChannel()">保存此供应商</button>
+        <button class="btn-ghost" onclick="cancelEdit()">取消</button>
+        <span id="ch-edit-msg" style="color:var(--muted);font-size:12px"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 资源池 ============ -->
+  <div class="page" id="page-pool">
+    <div class="card">
+      <div class="section-title">资源池（拖动调整模型顺序）</div>
+      <p class="hint" style="margin-bottom:12px">
+        池内模型从上到下即对外展示顺序；模型身份 = 模型名 + 供应商，同一模型名由不同供应商提供时视为各自独立的模型（ID 形如 模型名@供应商）。
+        池内模型才对外提供服务；未在池中登记的模型不可用。
+        供应商右侧的「文本 / 图形 / 音频 / 视频」小标签是实测能力：首次加入资源池时探测一次，「重测能力」才重发；探测后立即写入配置，刷新不丢。「立即检测模型」不会发能力请求。
+        auto-router 收到带图、音、视频的请求时会跳过缺少该能力的模型。web 通道有风控，只标文本。
+        排序只改列表顺序，点「保存全部配置」后才生效；手动拖动 / ▲▼ 会切回手动顺序。
+        「动态调整（运行时）」不改配置：顺序由最近 30 分钟健康度 / 耗时算出，同时用于真实选路；须在基础设置里开启动态排序。
+      </p>
+      <div class="btn-row" style="margin-bottom:12px">
+        <button class="btn-ghost" onclick="checkModelHealth()">立即检测模型</button>
+        <label style="display:inline-flex;align-items:center;gap:6px;margin:0;font-weight:400;font-size:13px">
+          排序：
+          <select id="pool-sort" onchange="sortPoolBy(this.value)" style="width:auto;padding:4px 8px">
+            <option value="manual">手动顺序（默认）</option>
+            <option value="image" title="带图形能力的模型排前面，同组内保持原顺序">图形能力优先</option>
+            <option value="latency" title="按模型真实调用平均响应耗时升序；无耗时数据的排末尾">响应快优先</option>
+            <option value="dynamic" title="按健康度/响应耗时分档的运行时顺序，不改写手工配置；需先在基础设置开启动态排序">动态调整（运行时）</option>
+          </select>
+        </label>
+        <span id="mh-pool-msg" style="color:var(--muted);font-size:12px"></span>
+      </div>
+      <div id="pool-list"></div>
+      <div class="ch-empty" id="pool-list-empty" style="display:none">资源池为空，可在下方检测模型并加入。</div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">模型检测（按供应商）</div>
+      <div class="fields-2">
+        <div class="field">
+          <label>选择供应商</label>
+          <select id="probe-cid"></select>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end">
+          <button class="btn-primary" onclick="probeModels()">检测模型</button>
+        </div>
+      </div>
+      <div id="probe-result" style="display:none">
+        <div id="probe-note" class="hint" style="margin-bottom:8px"></div>
+        <div id="probe-error" class="errbox" style="display:none"></div>
+        <table class="probe-table">
+          <thead><tr><th></th><th>模型 ID</th><th>供应商</th><th>上下文</th><th>数据源</th><th>说明</th></tr></thead>
+          <tbody id="probe-body"></tbody>
+        </table>
+        <div class="btn-row">
+          <button class="btn-primary btn-sm" onclick="addProbedToPool()">选中的加入资源池</button>
+          <button class="btn-ghost btn-sm" onclick="toggleProbeAll(true)">全选</button>
+          <button class="btn-ghost btn-sm" onclick="toggleProbeAll(false)">全不选</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- ============ 日志 ============ -->
+  <div class="page" id="page-logs">
+    <div class="toolbar">
+      <div class="btn-row" style="margin:0">
+        <button class="btn-ghost" onclick="loadLogs()">刷新</button>
+        <button class="btn-ghost" onclick="clearLogs()">清空日志</button>
+        <label style="display:inline-flex;align-items:center;gap:6px;margin-left:12px;font-weight:400">
+          <input type="checkbox" id="auto-refresh" checked style="width:auto"> 自动刷新（3秒）
+        </label>
+      </div>
+      <span style="color:var(--muted);font-size:12px">最近 200 条（最新在上，仅页面缓冲）</span>
+    </div>
+    <div class="log-box" id="log-box">加载中...</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let configData = null;       // GET /admin/api/config 的脱敏配置
+let editingCid = null;       // 正在编辑的供应商 id（null=新增）
+let channelsDraft = null;    // 前端编辑中的 channels 数组（字典）
+let modelPoolDraft = null;   // 资源池草稿：[{id, providers:[cid], enabled}]
+let providerRuntime = {};    // 供应商实时状态：{cid: {state, detail, enabled, reachable}}
+let autoRouterDraft = null;  // 虚拟 auto 模型草稿
+let probeResults = [];       // 最近一次模型检测结果
+const PROTECTED_KINDS = ["web", "mobilework"];  // 可改名，不可删除/改类型
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function toast(msg, isErr) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "toast show" + (isErr ? " err" : "");
+  setTimeout(() => t.classList.remove("show"), 3200);
+}
+
+// 自绘确认框：替代浏览器原生 confirm，样式与管理页一致。
+let confirmResolve = null;
+function closeConfirm(result) {
+  document.getElementById("confirm-mask").classList.remove("show");
+  if (confirmResolve) {
+    const done = confirmResolve;
+    confirmResolve = null;
+    done(!!result);
+  }
+}
+function askConfirm(message, opts) {
+  const o = opts || {};
+  if (confirmResolve) closeConfirm(false);
+  document.getElementById("confirm-title").textContent = o.title || "请确认";
+  document.getElementById("confirm-msg").textContent = message || "";
+  const ok = document.getElementById("confirm-ok");
+  ok.textContent = o.okText || "确定";
+  ok.className = o.danger ? "btn-danger" : "btn-primary";
+  return new Promise(resolve => {
+    confirmResolve = resolve;
+    document.getElementById("confirm-mask").classList.add("show");
+    setTimeout(() => ok.focus(), 30);
+  });
+}
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" &&
+      document.getElementById("confirm-mask").classList.contains("show")) closeConfirm(false);
+});
+
+let sessionInfo = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, {cache: "no-store", credentials: "same-origin",
+                               ...(opts || {})});
+  const d = await r.json().catch(() => ({}));
+  if (r.status === 401 && !path.startsWith("/admin/api/login")) {
+    showLogin("登录已过期，请重新登录");
+    throw new Error("需要登录");
+  }
+  if (!r.ok) {
+    const detail = d.detail || (d.errors ? d.errors.join("；") : "") || r.statusText;
+    throw new Error(detail);
+  }
+  return d;
+}
+
+function showLogin(msg) {
+  $("login-mask").style.display = "flex";
+  if (msg) $("login-err").textContent = msg;
+  setTimeout(() => $("login-pwd").focus(), 30);
+}
+
+async function doLogin(e) {
+  if (e) e.preventDefault();
+  $("login-err").textContent = "";
+  try {
+    const r = await fetch("/admin/api/login", {
+      method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({username: $("login-user").value.trim(),
+                            password: $("login-pwd").value}),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || "登录失败");
+    sessionInfo = {authenticated: true, username: d.username};
+    $("login-mask").style.display = "none";
+    $("login-pwd").value = "";
+    applySession();
+    loadOverview();
+    loadConfig();
+    toast("登录成功");
+  } catch (err) {
+    $("login-err").textContent = err.message;
+  }
+}
+
+async function doLogout() {
+  try { await api("/admin/api/logout", {method: "POST"}); } catch (_) {}
+  sessionInfo = {authenticated: false};
+  applySession();
+  showLogin();
+}
+
+function applySession() {
+  const ok = !!(sessionInfo && sessionInfo.authenticated);
+  $("btn-logout").style.display = ok ? "" : "none";
+  $("hdr-user").style.display = ok ? "" : "none";
+  if (ok) $("hdr-user").textContent = "👤 " + (sessionInfo.username || "admin");
+}
+
+async function initSession() {
+  try {
+    sessionInfo = await api("/admin/api/session");
+  } catch (_) {
+    sessionInfo = {authenticated: false};
+  }
+  if (sessionInfo && sessionInfo.authenticated) {
+    $("login-mask").style.display = "none";
+    applySession();
+    loadOverview();
+    loadConfig();
+  } else {
+    applySession();
+    showLogin();
+  }
+}
+
+// 请求历史：独立菜单页，渲染逻辑与总览解耦，避免为看表格加载整页总览数据。
+// 后端一次给满 200 条，筛选/翻页只重绘当前页，不再请求后端。
+let _recentData = [];  // 缓存原始数据（最多 200 条，最新在末尾）。
+let _recentPage = 1;   // 1-based，第一页 = 最新 20 条。
+const _RECENT_PAGE_SIZE = 20;
+function onRecentFilterChange() { _recentPage = 1; renderRecent(_recentData); }
+function gotoRecentPage(n) { _recentPage = n; renderRecent(_recentData); }
+function renderRecentPager(total, pages) {
+  const el = $("recent-pager");
+  if (!el) return;
+  if (!total) { el.innerHTML = ""; return; }
+  const mk = (label, p, dis) => '<button class="btn-ghost btn-sm" '
+    + (dis ? 'disabled style="opacity:.45;cursor:default"' : 'onclick="gotoRecentPage(' + p + ')"')
+    + '>' + label + '</button>';
+  const nums = [];
+  for (let i = 1; i <= pages; i++) {
+    nums.push('<button class="btn-ghost btn-sm" style="' + (i === _recentPage ? 'background:var(--primary);color:#fff' : '') + '" onclick="gotoRecentPage(' + i + ')">' + i + '</button>');
+  }
+  el.innerHTML = mk("« 首页", 1, _recentPage === 1)
+    + mk("‹ 上一页", _recentPage - 1, _recentPage === 1)
+    + nums.join("")
+    + mk("下一页 ›", _recentPage + 1, _recentPage === pages)
+    + mk("末页 »", pages, _recentPage === pages)
+    + '<span style="color:var(--muted);font-size:12px;margin-left:4px">共 ' + total + ' 条 / ' + pages + ' 页</span>';
+}
+// 来源程序配色：按来源名排序后依次分配色板，保证同一批数据里不同来源颜色必然不同。
+// 哈希取模会撞色（实测 Trae/WorkBuddy 撞成同色），改用稳定序号分配。
+const _CALLER_COLORS = [
+  {bg:"#dbeafe", fg:"#1d4ed8"}, {bg:"#dcfce7", fg:"#15803d"},
+  {bg:"#fef3c7", fg:"#b45309"}, {bg:"#ede9fe", fg:"#6d28d9"},
+  {bg:"#ffedd5", fg:"#c2410c"}, {bg:"#e0f2fe", fg:"#0369a1"},
+  {bg:"#fce7f3", fg:"#be185d"}, {bg:"#f1f5f9", fg:"#475569"},
+];
+let _callerColorMap = {};
+function callerColor(name) {
+  return _callerColorMap[String(name || "-")] || {bg:"#f1f5f9", fg:"#475569"};
+}
+function renderRecent(recent) {
+  _recentData = recent || [];
+  // 来源下拉：用当前数据里的实际来源填充，保留用户已选中的值。
+  const sel = $("recent-caller-filter");
+  const names = [...new Set(_recentData.map(r => r.caller || "-"))].sort();
+  if (sel) {
+    const keep = sel.value;
+    sel.innerHTML = '<option value="">全部来源</option>'
+      + names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+    sel.value = names.includes(keep) ? keep : "";
+  }
+  // 配色表按来源名顺序重建，保证同一批数据里各来源颜色互不相同。
+  _callerColorMap = {};
+  names.forEach((n, i) => { _callerColorMap[n] = _CALLER_COLORS[i % _CALLER_COLORS.length]; });
+  const picked = sel ? sel.value : "";
+  const all = _recentData.filter(r => !picked || (r.caller || "-") === picked)
+    .slice().reverse();  // 最新请求在最上面
+  // 分页：第一页取最新 20 条；筛选后条数变少时把页码钳回有效范围。
+  const pages = Math.max(1, Math.ceil(all.length / _RECENT_PAGE_SIZE));
+  if (_recentPage > pages) _recentPage = pages;
+  if (_recentPage < 1) _recentPage = 1;
+  const rows = all.slice((_recentPage - 1) * _RECENT_PAGE_SIZE, _recentPage * _RECENT_PAGE_SIZE);
+  renderRecentPager(all.length, pages);
+  $("recent-body").innerHTML = rows.length ? rows.map(r => {
+    // 降级：通过既有首通道失败后切到本通道，显式标注避免与决策列混淆。
+    const srcBadge = r.source === "none" ? '<span class="badge warn">none</span>'
+      : `<span class="badge info">${esc(r.source)}</span>`
+        + (r.fallback_from
+          ? `<br><span class="badge warn" title="决策首选 ${esc(r.fallback_from)} 调用失败，已降级到本通道">↳ 降级自 ${esc(r.fallback_from)}</span>`
+          : "");
+    const st = r.ok ? '<span class="badge ok">成功</span>' : '<span class="badge err">失败</span>';
+    const cname = r.caller || "-";
+    const ccolor = callerColor(cname);
+    const ckind = r.caller_kind === "process" ? "本机进程"
+      : r.caller_kind === "ip" ? "外部地址" : "来源未知";
+    const caller = `<span class="badge" title="${ckind}" style="background:${ccolor.bg};color:${ccolor.fg}">${esc(cname)}</span>`;
+    const modLabel = {text:"文本", image:"图形", audio:"音频", video:"视频"};
+    const mods = (r.modalities || []).map(x => modLabel[x] || x);
+    const modTxt = `<span class="badge ${mods.length > 1 ? "info" : ""}" title="请求实际携带的模态${r.data_uri ? "；图片为内联 data URI" : ""}">${esc(mods.join("/") || "文本")}${r.data_uri ? "·内联" : ""}</span>`;
+    // 跳过原因列：正文最多三行（跳过 / 优先与亲和 / 动态排序），
+    // 完整清单只在悬停提示里给，避免每条请求把整张表撑得很高。
+    const skips = r.skips || [];
+    const rankLosses = r.rank_losses || [];
+    const prefNames = r.preferred_first || [];
+    const pinName = r.pinned ? (r.pinned_model ? r.pinned_model + "@" + r.pinned : r.pinned) : "";
+    const frozenTxt = r.rank_frozen
+      ? "（" + (r.rank_frozen === "quiet" ? "安静时段冻结" : "冷却冻结") + "）" : "";
+    const detailLines = [];
+    if (skips.length) detailLines.push("跳过：" + skips.join("；"));
+    if (prefNames.length) detailLines.push("优先模型：" + prefNames.join("、"));
+    if (r.affinity_miss) detailLines.push("亲和失效：" + r.affinity_miss);
+    if (pinName) detailLines.push("亲和：" + pinName);
+    if (rankLosses.length) detailLines.push(
+      "动态排序：" + rankLosses.join("；") + frozenTxt
+      + "\n比较次序：硬门槛 → 模态 → 优先模型 → 健康度 → 速度 → 手工序");
+    const briefLines = [];
+    if (skips.length) briefLines.push(esc(skips.slice(0, 2).join("；"))
+      + (skips.length > 2 ? " 等 " + skips.length + " 项" : ""));
+    const routeBits = [];
+    if (prefNames.length) routeBits.push("优先：" + esc(prefNames.join("、")));
+    // 亲和失效是「同会话换了模型」的解释，正文用琥珀色加重，整行也淡底色标记。
+    if (r.affinity_miss) routeBits.push(
+      '<span style="color:var(--amber);font-weight:600">亲和失效：'
+      + esc(r.affinity_miss) + '</span>');
+    else if (pinName) routeBits.push("亲和：" + esc(pinName));
+    if (routeBits.length) briefLines.push(routeBits.join(" · "));
+    if (rankLosses.length) briefLines.push("动态排序：" + esc(rankLosses.slice(0, 2).join("；"))
+      + (rankLosses.length > 2 ? " 等 " + rankLosses.length + " 项" : "")
+      + esc(frozenTxt));
+    const skipTxt = briefLines.length
+      ? `<div style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden" title="${esc(detailLines.join("\n"))}">${briefLines.slice(0, 3).join("<br>")}</div>`
+      : '<span style="color:var(--muted)">-</span>';
+    return `<tr${r.affinity_miss ? ' style="background:#fffbeb"' : ''}>
+      <td class="mono">${esc(r.time)}</td>
+      <td>${caller}</td>
+      <td>${srcBadge}</td>
+      <td>${st}</td>
+      <td class="mono">${esc(r.model || "-")}${r.resolved ? '<br><span style="color:var(--muted);font-size:11px">→ ' + esc(r.resolved) + '</span>' : ""}</td>
+      <td>${modTxt}</td>
+      <td style="max-width:260px;word-break:break-all">${skipTxt}</td>
+      <td class="mono" title="${r.tokens_estimated ? '上游未提供 usage，本地估算' : '上游实测'}">${r.tokens_estimated ? '≈' : ''}${r.prompt_tokens || 0}</td>
+      <td class="mono" title="${r.tokens_estimated ? '上游未提供 usage，本地估算' : '上游实测'}">${r.tokens_estimated ? '≈' : ''}${r.completion_tokens || 0}</td>
+      <td class="mono">${r.latency == null ? "-" : r.latency + "s"}</td>
+      <td style="max-width:240px;word-break:break-all">${esc(r.error || "") || '<span style="color:var(--muted)">-</span>'}</td>
+    </tr>`;
+  }).join("") : '<tr><td colspan="11" class="empty">暂无请求记录</td></tr>';
+}
+
+async function loadRecent() {
+  try {
+    const d = await api("/admin/api/overview");
+    renderRecent(d.recent);
+    $("recentUpdated").textContent = "更新于 " + new Date().toLocaleTimeString();
+  } catch (e) {
+    $("recent-body").innerHTML = '<tr><td colspan="11" class="empty">加载失败：' + esc(e.message) + '</td></tr>';
+  }
+}
+
+// 一级菜单切换；配置草稿常驻 DOM，切页不再重新拉取，避免未保存改动丢失
+function activatePage(name) {
+  document.querySelectorAll(".tab").forEach(t =>
+    t.classList.toggle("active", t.dataset.page === name));
+  document.querySelectorAll(".page").forEach(p =>
+    p.classList.toggle("active", p.id === "page-" + name));
+  if (name === "logs") loadLogs();
+  if (name === "recent") loadRecent();
+}
+document.querySelectorAll(".tab").forEach(tab => {
+  tab.onclick = () => activatePage(tab.dataset.page);
+});
+// 兼容原来的二级便签入口（编辑供应商 / 检测模型时自动切页）
+function activateCfgTab(name) { activatePage(name); }
+
+function fmtDuration(sec) {
+  if (sec < 60) return sec + " 秒";
+  if (sec < 3600) return Math.floor(sec/60) + " 分 " + (sec%60) + " 秒";
+  if (sec < 86400) return Math.floor(sec/3600) + " 小时 " + Math.floor((sec%3600)/60) + " 分";
+  return Math.floor(sec/86400) + " 天 " + Math.floor((sec%86400)/3600) + " 小时";
+}
+
+const KIND_LABEL = {web:"web 网页桥接", official:"official 官方", mobilework:"mobilework 本地"};
+
+// ==================== 模型级可用性 ====================
+
+const MODEL_HEALTH_DEFAULT = {enabled: true, interval: 300, catalog_check: true,
+  min_calls: 5, min_success_rate: 0.6, auto_disable_missing: true,
+  auto_disable_failing: false,
+  probe: {enabled: false, max_tokens: 1, timeout: 10}};
+const QUIET_DEFAULT = {enabled: false, ranges: ["23:00-07:00"]};
+let modelHealthState = {};   // model -> [状态行]，由 overview / 手工检测填充
+
+const MODEL_STATE_LABEL = {ok: "正常", missing: "已下架", failing: "成功率低",
+  unverified: "未验证", probe_failed: "探测失败", quota_exhausted: "额度已用尽"};
+const MODEL_STATE_CLS = {ok: "ok", missing: "err", failing: "warn",
+  unverified: "info", probe_failed: "err", quota_exhausted: "warn"};
+
+function modelHealthBadge(model) {
+  const rows = modelHealthState[model] || [];
+  if (!rows.length) return '<span class="badge info" style="font-size:11px">未检测</span>';
+  const rank = {ok: 0, unverified: 1, quota_exhausted: 2, probe_failed: 2, failing: 3, missing: 4};
+  let worst = rows[0];
+  for (const r of rows) {
+    if ((rank[r.state] ?? 0) > (rank[worst.state] ?? 0)) worst = r;
+  }
+  const label = MODEL_STATE_LABEL[worst.state] || worst.state;
+  const cls = MODEL_STATE_CLS[worst.state] || "warn";
+  const detail = rows.map(r => `${r.cid}：${MODEL_STATE_LABEL[r.state] || r.state}（${r.reason || ""}）`).join("\n");
+  return `<span class="badge ${cls}" style="font-size:11px" title="${esc(detail)}">${esc(label)}</span>`;
+}
+
+// 模型可用率 = 模型探测存活次数 / 探测总次数：真实调用、清单核对、极小探测各算一次。
+// 这是模型级指标，与供应商「可达性」（域名连通探测）是两套独立口径，别混为一谈。
+// 同一模型挂多个供应商时合并分子分母，给出整体比例。
+function modelHealthRate(m) {
+  const rows = modelHealthState[m.id] || [];
+  let ok = 0, total = 0;
+  for (const r of rows) {
+    ok += Math.max(0, Number(r && r.health_ok) || 0);
+    total += Math.max(0, Number(r && r.health_total) || 0);
+  }
+  const tip = "模型可用 = 模型探测存活次数 / 探测总次数（真实调用、清单核对、极小探测各算一次）；不同于供应商「可达性」";
+  if (!total) return `<span class="metric" title="${tip}">模型可用 --</span>`;
+  const pct = ok / total * 100;
+  const cls = pct >= 90 ? "good" : pct >= 60 ? "warn" : "bad";
+  return `<span class="metric ${cls}" title="${tip}：${ok}/${total}">模型可用 ${pct.toFixed(1)}%</span>`;
+}
+
+function rateMetricHtml(rate, ok, total, tip) {
+  if (rate == null) return '<span style="color:var(--muted)">-</span>';
+  const r = Number(rate);
+  const cls = r >= 90 ? "good" : r >= 60 ? "warn" : "bad";
+  return `<span class="metric ${cls}" title="${esc(tip)}：${ok}/${total}">${r.toFixed(1)}%</span>`;
+}
+
+function latencyMetricHtml(lat, source) {
+  if (lat == null) return '<span style="color:var(--muted)">-</span>';
+  const tip = source === "probe" ? "探测连接耗时" : "真实调用平均耗时";
+  return `<span class="latency-tag" title="${esc(tip)}">${Number(lat).toFixed(2)}s</span>`;
+}
+
+async function checkModelHealth() {
+  const setMsg = text => ["mh-check-msg", "mh-pool-msg"].forEach(id => {
+    const el = $(id);
+    if (el) el.textContent = text;
+  });
+  setMsg("检测中（核对上游清单）...");
+  try {
+    const r = await api("/admin/api/model-health/check", {method: "POST"});
+    if (!r.ok) throw new Error(r.error || "检测失败");
+    if (r.quiet) {
+      const note = r.note || "安静时段内跳过主动检测";
+      setMsg(note);
+      toast(note);
+      return;
+    }
+    const next = {};
+    for (const row of (r.models || [])) {
+      (next[row.model] = next[row.model] || []).push(row);
+    }
+    modelHealthState = next;
+    const states = r.describe?.states || {};
+    const text = Object.entries(states).map(([k, v]) => `${MODEL_STATE_LABEL[k] || k} ${v}`).join(" / ");
+    setMsg(`已检测 ${r.checked} 项：${text || "无"}`);
+    renderResourcePool();
+    loadOverview();
+  } catch (e) {
+    setMsg("检测失败：" + e.message);
+    toast("模型检测失败: " + e.message, true);
+  }
+}
+
+// ==================== 总览 ====================
+
+// 模型 Token 用量：按 (真实模型, 供应商) 展示落盘明细。
+// 自包含（会被测试按函数名抽到 node 实跑），不引用模块级变量。
+function renderTokenByModel(rows, grandTotal) {
+  const esc_ = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => (
+    {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+  const fmt_ = n => {
+    const v = Number(n) || 0, a = Math.abs(v);
+    if (a < 10000) return v.toLocaleString();
+    if (a >= 100000000) return (v / 100000000).toFixed(2) + "亿";
+    return (v / 10000).toFixed(a < 1000000 ? 2 : 1) + "万";
+  };
+  const exact_ = n => (Number(n) || 0).toLocaleString();
+  const time_ = ts => {
+    const v = Number(ts) || 0;
+    if (!v) return "-";
+    const d = new Date(v * 1000);
+    if (isNaN(d.getTime())) return "-";
+    const p = x => String(x).padStart(2, "0");
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " "
+      + p(d.getHours()) + ":" + p(d.getMinutes());
+  };
+  const list = (Array.isArray(rows) ? rows : [])
+    .filter(r => r && r.model && r.channel)
+    .map(r => {
+      const p = Number(r.prompt_tokens) || 0;
+      const c = Number(r.completion_tokens) || 0;
+      return {r: r, total: Number(r.total_tokens) || (p + c), p: p, c: c};
+    })
+    .sort((a, b) => b.total - a.total);
+  if (!list.length) {
+    return '<tr><td colspan="7" class="empty">按模型明细自本次升级重启后开始累计，历史总量见上方「累计 Token」卡片</td></tr>';
+  }
+  const total = Number(grandTotal) || 0;
+  return list.map(x => {
+    const r = x.r;
+    const pct = total > 0 ? (x.total / total * 100).toFixed(1) + "%" : "-";
+    const est = ((Number(r.estimated_prompt_tokens) || 0)
+      + (Number(r.estimated_completion_tokens) || 0)) > 0 ? " · 含估算" : "";
+    return `<tr>
+      <td>${esc_(r.model)}</td>
+      <td><span class="badge info">${esc_(r.channel)}</span></td>
+      <td title="${exact_(x.p)}">${fmt_(x.p)}</td>
+      <td title="${exact_(x.c)}">${fmt_(x.c)}</td>
+      <td title="${exact_(x.total)}${est}">${fmt_(x.total)}</td>
+      <td title="占上方累计 Token 的比例；明细自升级后起算，各行之和可能小于 100%">${pct}</td>
+      <td style="color:var(--muted);font-size:12px">${time_(r.first_at)} ~ ${time_(r.last_at)}</td>
+    </tr>`;
+  }).join("");
+}
+
+async function loadOverview() {
+  try {
+    const d = await api("/admin/api/overview");
+    const s = d.stats, ads = d.adapters;
+    // 历史累计 token：落盘账本，重启/热重载不清零；本次统计仍是内存口径。
+    const th = d.token_history || {total_tokens: 0, prompt_tokens: 0,
+      completion_tokens: 0, estimated_prompt_tokens: 0, estimated_completion_tokens: 0};
+
+    const openCount = ads.filter(a => a.breaker_state === "open").length;
+    const downCount = ads.filter(a => a.usable === false && a.enabled !== false).length;
+    const hdrBad = openCount + downCount;
+    $("hdr-status").className = "badge " + (hdrBad > 0 ? "warn" : "ok");
+    $("hdr-status").textContent = hdrBad > 0
+      ? (openCount + " 个熔断 · " + downCount + " 个不可达") : "服务正常";
+
+    const qh = d.quiet_hours || {};
+    const dyn = d.dynamic_sort || {};
+    // Token 卡片按量级选单位：不足 1 万显示原数，破亿用「亿」，其余用「万」；悬停可看精确值。
+    // 定义在函数体内，避免被测试按函数名抽取到 node 时丢掉模块级变量。
+    const fmtToken = n => {
+      const v = Number(n) || 0;
+      const a = Math.abs(v);
+      if (a < 10000) return v.toLocaleString();
+      if (a >= 100000000) return (v / 100000000).toFixed(2) + "亿";
+      return (v / 10000).toFixed(a < 1000000 ? 2 : 1) + "万";
+    };
+    const exactNum = n => (Number(n) || 0).toLocaleString();
+    const cards = [
+      ["总请求数", s.total.toLocaleString(), "成功 " + s.success + " / 失败 " + s.failed],
+      ["成功率", s.success_rate == null ? "-" : s.success_rate + "%", "池内所有供应商汇总"],
+      ["本次 Token",
+        `<span title="精确值 ${exactNum(s.total_tokens)}；prompt ${exactNum(s.prompt_tokens)} · completion ${exactNum(s.completion_tokens)}">${fmtToken(s.total_tokens)}</span>`,
+        "本进程启动起算"],
+      ["累计 Token",
+        `<span title="精确值 ${exactNum(th.total_tokens)}；prompt ${exactNum(th.prompt_tokens)} · completion ${exactNum(th.completion_tokens)}${th.estimated_prompt_tokens || th.estimated_completion_tokens ? "（含估算）" : ""}">${fmtToken(th.total_tokens)}</span>`,
+        "落盘累计 · 重启不清零"],
+      ["运行时间", fmtDuration(s.uptime_seconds), "启动于本进程"],
+      ["可用供应商", ads.filter(a => a.usable !== false).length + " / " + ads.length,
+        "配置停用 " + ads.filter(a => a.enabled === false).length
+        + " · 不可达 " + ads.filter(a => a.usable === false && a.enabled !== false).length],
+      ["可达性监测", d.health_check
+        ? (d.health_check.config.enabled ? (d.health_check.running ? "开启" : "未运行") : "关闭")
+        : "未启用",
+        d.health_check
+          ? (d.health_check.config.enabled
+              ? `每 ${d.health_check.config.interval}s 检测 · 不可达 ${(d.health_check.down || []).length} 个`
+              : `定期检测已关闭 · 当前不可达 ${(d.health_check.down || []).length} 个`)
+          : ""],
+      ["资源池模型", (d.model_pool || []).length + " 个",
+        "对外暴露 " + (d.exposed_model_count || 0) + " 条（含供应商变体）"],
+      ["安静时段", (qh.invalid_ranges || []).length ? "配置无效"
+        : (qh.active ? "安静中" : (qh.enabled ? "未到时段" : "未启用")),
+        (qh.invalid_ranges || []).length
+          ? "非法时段：" + (qh.invalid_ranges || []).join(", ")
+          : (qh.enabled ? "时段 " + (qh.ranges || []).join(", ")
+              + (qh.active ? " · 主动检测已跳过" : "") : "主动检测照常运行")],
+      ["动态排序", dyn.enabled ? (dyn.frozen === "quiet" ? "安静中冻结"
+        : "运行时") : "关闭",
+        dyn.enabled ? `已重排 ${Object.keys(dyn.scopes || {}).length} 组候选；不写手工配置`
+          : "按手工顺序选路"],
+    ];
+    $("stat-cards").innerHTML = cards.map(([label, value, sub]) =>
+      `<div class="card"><div class="stat-label">${label}</div><div class="stat-value">${value}</div><div class="stat-sub">${sub}</div></div>`
+    ).join("");
+
+    // 模型级 token 明细：账本新增维度，可能与上方历史总量不等（明细自升级后起算）。
+    $("token-by-model-body").innerHTML = renderTokenByModel(th.by_model, th.total_tokens);
+
+    const POOL_STATE_LABEL = {
+      ok: "正常", cooling: "风控冷却", disabled: "已停用",
+      open: "熔断中", half_open: "半开探测",
+      unreachable: "不可用", unknown: "未配置"
+    };
+    // 模型级检测状态随总览一起带下来，供资源池页复用；只在内容变化时重绘，
+    // 避免 3 秒轮询打断用户正在进行的拖动/输入。
+    const nextMH = {};
+    for (const m of (d.model_pool || [])) nextMH[m.id] = m.model_health || [];
+    const nextRows = dyn.rows || [];
+    const viewChanged = JSON.stringify(nextRows) !== JSON.stringify(window.dynamicRows || [])
+      || !!dyn.enabled !== !!window.dynamicSortEnabled;
+    window.dynamicRows = nextRows;
+    window.dynamicSortEnabled = !!dyn.enabled;
+    if (JSON.stringify(nextMH) !== JSON.stringify(modelHealthState) || viewChanged) {
+      modelHealthState = nextMH;
+      if (configData) renderResourcePool();
+    }
+
+    const poolItems = d.model_pool || [];
+    $("pool-overview-body").innerHTML = poolItems.length ? poolItems.map((m, i) => {
+      const states = m.provider_states || {};
+      const registered = m.providers || [];
+      const available = m.available_providers || [];
+      const providers = registered.map(cid => {
+        const st = states[cid] || "unknown";
+        const cls = st === "ok" ? "info"
+          : (st === "cooling" || st === "open") ? "err" : "warn";
+        const label = POOL_STATE_LABEL[st] ?? "未知";
+        return `<span class="badge ${cls}" style="margin-right:4px" title="${esc(cid)}：${esc(label)}">${esc(cid)} · ${esc(label)}</span>`;
+      }).join("");
+      const stateKeys = registered.map(cid => states[cid] || "unknown");
+      let st;
+      if (m.virtual) {
+        st = `<span class="badge ok">虚拟自动</span> <span style="color:var(--muted);font-size:12px">策略 ${esc(m.strategy || "priority")}</span>`;
+      } else if (m.enabled === false) {
+        st = '<span class="badge warn">已停用</span>';
+      } else if (!registered.length) {
+        st = '<span class="badge warn">未指定供应商</span>';
+      } else if (available.length === registered.length) {
+        st = '<span class="badge ok">已上线</span>';
+      } else if (available.length) {
+        st = '<span class="badge warn">部分可用</span>';
+      } else {
+        const reasons = [...new Set(stateKeys)].map(k => POOL_STATE_LABEL[k] || "不可用");
+        st = `<span class="badge warn">${esc(reasons.join(" / "))}</span>`;
+      }
+      return `<tr>
+        <td class="mono">${i + 1}</td>
+        <td class="mono">${esc(m.id)}${m.virtual ? '<span class="builtin-tag">不绑定供应商</span>' : ""}</td>
+        <td>${providers || (m.virtual ? '<span style="color:var(--muted);font-size:12px">自动从资源池选择</span>' : '<span style="color:var(--muted);font-size:12px">未指定供应商</span>')}${m.virtual ? "" : `<span class="overview-caps">${capabilityBadges(m)}</span>`}</td>
+        <td>${m.virtual ? '<span style="color:var(--muted);font-size:12px">虚拟模型</span>'
+          : `${modelHealthBadge(m.id)} ${modelHealthRate(m)} ${latencyTag(m)}`}</td>
+        <td>${st}</td>
+      </tr>`;
+    }).join("") : '<tr><td colspan="5" class="empty">资源池为空，/v1/models 将列出全部模型（兼容模式）</td></tr>';
+
+    const rows = ads.map(a => {
+      const br = a.breaker_state === "open" ? '<span class="badge err">熔断中</span>'
+        : a.breaker_state === "half_open" ? '<span class="badge warn">半开探测</span>'
+        : '<span class="badge ok">正常</span>';
+      const usable = a.usable !== false
+        ? '<span class="badge ok">可用</span>'
+        : (a.enabled === false ? '<span class="badge warn">配置停用</span>'
+          : '<span class="badge err">不可达·已停用</span>');
+
+      // 主动可达性检测：连续失败达阈值才判不可达，恢复需连续成功；带检测耗时。
+      const rc = a.reachability;
+      let healthTxt;
+      if (rc && rc.last_check) {
+        const st = rc.down ? '<span class="badge err">不可达</span>'
+          : rc.ok ? '<span class="badge ok">可达</span>' : '<span class="badge warn">检测失败</span>';
+        const t = new Date(rc.last_check * 1000).toLocaleTimeString();
+        const latency = rc.check_latency != null ? ` · 探测 ${rc.check_latency}s` : "";
+        healthTxt = `${st}<br><span style="color:var(--muted);font-size:12px">${esc(t)}${esc(latency)} · 连败 ${rc.fail_streak || 0}</span>`;
+        if (rc.detail) healthTxt += `<br><span style="color:var(--muted);font-size:12px">${esc(rc.detail)}</span>`;
+      } else {
+        const h = a.health || {};
+        healthTxt = h.ok ? '<span class="badge ok">可达</span>'
+          : (h.detail ? `<span class="badge warn">${esc(h.detail)}</span>` : '<span class="badge warn">未知</span>');
+      }
+      if (a.kind === "web" && a.guard && a.guard.cooldown_remaining > 0) {
+        healthTxt += `<br><span class="badge err">风控冷却 ${fmtDuration(a.guard.cooldown_remaining)}</span>`;
+      }
+      const rate = a.success_rate == null ? '<span class="muted" style="color:var(--muted)">-</span>'
+        : `<span class="${a.success_rate >= 95 ? "badge ok" : a.success_rate >= 70 ? "badge warn" : "badge err"}">${a.success_rate}%</span>`;
+      const healthRateTxt = rateMetricHtml(a.health_rate, a.health_ok, a.health_total,
+        "供应商可达性 = 域名连通探测存活次数 / 探测总次数（不消耗 token）；不同于模型「模型可用」");
+      const respTxt = latencyMetricHtml(a.response_latency, a.latency_source);
+      return `<tr>
+        <td>${esc(a.name)}<br><span class="mono" style="color:var(--muted)">${esc(a.cid)}</span></td>
+        <td>${esc(KIND_LABEL[a.kind] || a.kind)}</td>
+        <td>P${a.priority}</td>
+        <td>${usable}</td>
+        <td>${br}<br><span style="color:var(--muted);font-size:12px">失败 ${a.breaker_fails}</span></td>
+        <td style="max-width:260px;word-break:break-all">${healthTxt}</td>
+        <td>${healthRateTxt}</td>
+        <td>${a.ok}<br><span style="color:var(--muted);font-size:12px">失败 ${a.fail}</span></td>
+        <td>${rate}</td>
+        <td>${respTxt}</td>
+        <td style="max-width:260px;word-break:break-all">${esc(a.last_error || "") || '<span style="color:var(--muted)">-</span>'}</td>
+      </tr>`;
+    }).join("");
+    $("ch-table").querySelector("tbody").innerHTML = rows || '<tr><td colspan="11" class="empty">暂无供应商</td></tr>';
+
+    renderRecent(d.recent);
+
+    $("lastUpdated").textContent = "更新于 " + new Date().toLocaleTimeString();
+  } catch (e) {
+    $("hdr-status").className = "badge err";
+    $("hdr-status").textContent = "连接失败";
+    toast("加载总览失败: " + e.message, true);
+  }
+}
+
+async function postAct(url, okMsg) {
+  try {
+    await api(url, {method: "POST"});
+    toast(okMsg);
+    loadOverview();
+  } catch (e) { toast("操作失败: " + e.message, true); }
+}
+
+async function resetAllStats() {
+  if (!await askConfirm("确定重置所有统计？\n\n包括：真实调用成功率/延迟/token、模型健康度、"
+    + "供应商探测统计、最近请求记录、token 历史累计。\n熔断、风控冷却、会话亲和、能力标签不受影响。",
+    {title: "重置所有统计", okText: "确定重置", danger: true})) return;
+  try {
+    const r = await api("/admin/api/stats/reset", {method: "POST"});
+    if (!r.ok) throw new Error(r.error || "重置失败");
+    toast("已重置所有统计，检测数据将从零重新累计");
+    await loadOverview();
+  } catch (e) {
+    toast("重置统计失败: " + e.message, true);
+  }
+}
+
+async function runHealthCheck() {
+  const btn = document.querySelector('[onclick="runHealthCheck()"]');
+  if (btn) { btn.disabled = true; btn.textContent = "检测中..."; }
+  try {
+    const r = await api("/admin/api/health/check", {method: "POST"});
+    if (r.quiet) { toast(r.note || "安静时段内跳过主动检测"); return; }
+    const down = r.down || [];
+    toast(down.length
+      ? `已检测 ${r.checked} 个供应商；不可达：${down.join(", ")}（其下模型已停用）`
+      : `已检测 ${r.checked} 个供应商，全部可达`, down.length > 0);
+  } catch (e) {
+    toast("检测失败: " + e.message, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "立即检测供应商"; }
+    loadOverview();
+  }
+}
+
+// ==================== 日志 ====================
+
+async function loadLogs() {
+  try {
+    const r = await api("/admin/api/logs?limit=200");
+    const box = $("log-box");
+    const lines = (r.logs || []).slice().reverse();  // 最新日志在最上面
+    if (!lines.length) { box.textContent = "暂无日志"; return; }
+    box.innerHTML = lines.map(l => {
+      let cls = "";
+      if (l.includes("[WARNING]") || l.includes("[WARN]")) cls = "warn";
+      else if (l.includes("[ERROR]")) cls = "error";
+      else if (l.includes("[INFO]")) cls = "info";
+      return `<span class="${cls}">${esc(l)}</span>`;
+    }).join("\n");
+    box.scrollTop = 0;  // 最新在上，停在顶部
+  } catch (e) {
+    $("log-box").textContent = "加载失败: " + e.message;
+  }
+}
+
+async function clearLogs() {
+  if (!await askConfirm("清空页面日志缓冲？磁盘日志文件不受影响。",
+    {title: "清空日志", okText: "清空", danger: true})) return;
+  try {
+    await api("/admin/api/logs/clear", {method: "POST"});
+    loadLogs();
+    toast("日志已清空");
+  } catch (e) { toast("清空失败: " + e.message, true); }
+}
+
+// ==================== 供应商配置 ====================
+
+const AUTO_ROUTER_DEFAULT = {enabled: false, id: "auto-router", strategy: "priority",
+  rotation_scope: "client", affinity_window: 600, candidates: []};
+const DYNAMIC_SORT_DEFAULT = {enabled: false, window_minutes: 30, health_high: 95,
+  health_low: 70, lead_ratio: 0.2, rebalance_cooldown: 300,
+  observation_every: 5, quiet_freeze: true, preferred_models: []};
+const HEALTH_DEFAULT = {enabled: true, interval: 30, fail_threshold: 2,
+  ok_threshold: 2, auto_disable: true};
+
+function autoCandidatesText() {
+  return (autoRouterDraft.candidates || []).map(c =>
+    (c.providers || []).length
+      ? c.providers.map(cid => c.model + "@" + cid).join(",")
+      : c.model).join(", ");
+}
+
+function parseAutoCandidates(text) {
+  const out = [], seen = new Set();
+  String(text || "").split(/[,，]/).map(s => s.trim()).filter(Boolean).forEach(token => {
+    const at = token.lastIndexOf("@");
+    const model = (at > 0 ? token.slice(0, at) : token).trim();
+    const cid = at > 0 ? token.slice(at + 1).trim() : "";
+    if (!model || seen.has(model)) return;
+    seen.add(model);
+    out.push({model, providers: cid ? [cid] : []});
+  });
+  return out;
+}
+
+function renderAutoRouter() {
+  const a = autoRouterDraft || AUTO_ROUTER_DEFAULT;
+  $("cfg-auto-enabled").value = String(!!a.enabled);
+  $("cfg-auto-id").value = a.id || "auto-router";
+  $("cfg-auto-strategy").value = a.strategy || "priority";
+  $("cfg-auto-scope").value = a.rotation_scope || "client";
+  $("cfg-auto-affinity").value = String(Math.round(
+    (a.affinity_window == null ? 600 : Number(a.affinity_window)) / 60));
+  $("cfg-auto-candidates").value = autoCandidatesText();
+}
+
+async function loadConfig() {
+  try {
+    const d = await api("/admin/api/config");
+    configData = d.config;
+    providerRuntime = d.provider_runtime || {};
+    channelsDraft = (configData.channels || []).map(c => JSON.parse(JSON.stringify(c)));
+    modelPoolDraft = (configData.model_pool || []).map(c => JSON.parse(JSON.stringify(c)));
+    autoRouterDraft = JSON.parse(JSON.stringify(configData.auto_router || AUTO_ROUTER_DEFAULT));
+
+    // 全局设置
+    $("cfg-keys").value = (configData.keys || []).join(", ");
+    $("cfg-require-key").value = String(configData.require_key);
+    $("cfg-pfx").value = (configData.public_prefixes || []).join(", ");
+    $("cfg-networks").value = (configData.listen_networks || []).join(", ");
+    const auth = configData.admin_auth || {};
+    $("cfg-admin-user").value = auth.username || "admin";
+    $("cfg-admin-pwd").value = "";
+    const p = configData.pool || {};
+    $("cfg-fail-threshold").value = p.fail_threshold ?? 3;
+    $("cfg-cooldown").value = p.cooldown ?? 300;
+    $("cfg-half-open").value = p.half_open_probes ?? 1;
+    $("cfg-affinity").value = p.affinity_window ?? 15;
+    $("cfg-prefer-official").value = String(p.prefer_official || false);
+    $("cfg-hostport").value = (configData.host || "127.0.0.1") + ":" + (configData.port || 8090);
+    const hc = Object.assign({}, HEALTH_DEFAULT, configData.health_check || {});
+    $("cfg-hc-enabled").value = String(!!hc.enabled);
+    $("cfg-hc-interval").value = hc.interval;
+    $("cfg-hc-fail").value = hc.fail_threshold;
+    $("cfg-hc-ok").value = hc.ok_threshold;
+    $("cfg-hc-auto-disable").value = String(!!hc.auto_disable);
+    const mh = Object.assign({}, MODEL_HEALTH_DEFAULT, configData.model_health || {});
+    const mhp = Object.assign({}, MODEL_HEALTH_DEFAULT.probe, mh.probe || {});
+    $("cfg-mh-enabled").value = String(!!mh.enabled);
+    $("cfg-mh-interval").value = mh.interval;
+    $("cfg-mh-catalog").value = String(!!mh.catalog_check);
+    $("cfg-mh-min-calls").value = mh.min_calls;
+    $("cfg-mh-min-rate").value = mh.min_success_rate;
+    $("cfg-mh-auto-missing").value = String(!!mh.auto_disable_missing);
+    $("cfg-mh-auto-failing").value = String(!!mh.auto_disable_failing);
+    $("cfg-mh-probe-enabled").value = String(!!mhp.enabled);
+    $("cfg-mh-probe-tokens").value = mhp.max_tokens;
+    $("cfg-mh-probe-timeout").value = mhp.timeout;
+    const dyn = Object.assign({}, DYNAMIC_SORT_DEFAULT, configData.dynamic_sort || {});
+    $("cfg-dyn-enabled").value = String(!!dyn.enabled);
+    $("cfg-dyn-window").value = dyn.window_minutes;
+    $("cfg-dyn-cooldown").value = dyn.rebalance_cooldown;
+    $("cfg-dyn-high").value = dyn.health_high;
+    $("cfg-dyn-low").value = dyn.health_low;
+    $("cfg-dyn-lead").value = dyn.lead_ratio;
+    $("cfg-dyn-observation").value = dyn.observation_every;
+    $("cfg-dyn-quiet-freeze").value = String(dyn.quiet_freeze !== false);
+    $("cfg-dyn-preferred").value = (dyn.preferred_models || []).join(", ");
+    const quiet = Object.assign({}, QUIET_DEFAULT, configData.quiet_hours || {});
+    $("cfg-quiet-enabled").value = String(!!quiet.enabled);
+    $("cfg-quiet-ranges").value = (quiet.ranges || []).join(", ");
+    $("cfg-rr-enabled").value = String(!!(configData.reasoning_repair || {}).enabled);
+
+    $("cfg-msg-box").innerHTML = "";
+    $("cfg-save-msg").textContent = "";
+    const probeSel = $("probe-cid");
+    probeSel.innerHTML = channelsDraft.map(c =>
+      `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`).join("");
+    renderChannelList();
+    renderResourcePool();
+    renderAutoRouter();
+    cancelEdit();
+  } catch (e) {
+    toast("加载配置失败: " + e.message, true);
+  }
+}
+
+function renderChannelList() {
+  const body = $("ch-list-body");
+  const list = channelsDraft || [];
+  $("ch-list-empty").style.display = list.length ? "none" : "";
+  body.innerHTML = list.map((c, i) => {
+    const builtin = PROTECTED_KINDS.includes(c.kind);
+    const models = (modelPoolDraft || [])
+      .filter(m => (m.providers || []).includes(c.id))
+      .map(m => m.id)
+      .join(", ") || "未入池";
+    const rt = providerRuntime[c.id] || {};
+    return `<tr>
+    <td class="mono">${esc(c.id)}</td>
+    <td>${esc(c.name)}${builtin ? '<span class="builtin-tag">内置</span>' : ""}</td>
+    <td>${esc(KIND_LABEL[c.kind] || c.kind)}</td>
+    <td>P${esc(c.priority)}</td>
+    <td><label class="switch" style="margin:0">
+      <input type="checkbox" ${c.enabled === false ? "" : "checked"}
+        onchange="toggleChannel(${i}, this.checked)">${c.enabled === false ? "停用" : "启用"}
+    </label></td>
+    <td class="mono">${esc(models)}</td>
+    <td>${rateMetricHtml(rt.health_rate, rt.health_ok, rt.health_total,
+      "供应商可达性 = 域名连通探测存活次数 / 探测总次数（不消耗 token）；不同于模型「模型可用」")}</td>
+    <td>${latencyMetricHtml(rt.response_latency, rt.latency_source)}</td>
+    <td><div class="ch-row">
+      <button class="btn-ghost btn-sm" onclick="editChannel('${esc(c.id)}')">编辑</button>
+      <button class="btn-ghost btn-sm" onclick="quickProbe('${esc(c.id)}')">检测模型</button>
+      ${builtin ? '<span class="builtin-tag" title="内置供应商不可删除">不可删</span>'
+                : `<button class="btn-danger btn-sm" onclick="deleteChannel('${esc(c.id)}')">删除</button>`}
+    </div></td>
+  </tr>`;
+  }).join("");
+}
+
+function toggleChannel(i, checked) {
+  if (!channelsDraft || !channelsDraft[i]) return;
+  channelsDraft[i].enabled = checked;
+  renderChannelList();
+  toast("启停已调整，保存全部配置后生效");
+}
+
+function newChannel() {
+  editingCid = null;
+  activateCfgTab("providers");
+  $("ch-editor").style.display = "";
+  $("ch-editor-title").textContent = "添加供应商";
+  $("in-cid").value = "";
+  $("in-cid").disabled = false;
+  $("in-name").value = "";
+  $("in-kind").value = "web";
+  $("in-kind").disabled = false;
+  $("in-timeout").value = "";
+  clearSensitive();
+  kindChanged();
+  $("ch-edit-msg").textContent = "";
+  $("ch-editor").scrollIntoView({behavior: "smooth"});
+}
+
+// 敏感字段：回填时把「已设置」信息放 placeholder，value 留空
+function setSecretPlaceholder(inputId, secretValue, label) {
+  const el = $(inputId);
+  if (secretValue) {
+    el.value = "";
+    el.placeholder = "已设置（留空沿用）";
+  } else {
+    el.value = "";
+    el.placeholder = label;
+  }
+}
+
+function clearSensitive() {
+  ["in-password", "in-token", "in-device", "in-api-key"].forEach(id => {
+    $(id).value = "";
+    $(id).placeholder = "";
+  });
+}
+
+function editChannel(cid) {
+  const c = (channelsDraft || []).find(x => x.id === cid);
+  if (!c) return;
+  editingCid = cid;
+  activateCfgTab("providers");
+  $("ch-editor").style.display = "";
+  $("ch-editor-title").textContent = "编辑供应商 " + cid;
+  $("in-cid").value = c.id;
+  $("in-cid").disabled = false;   // 允许改名（内置供应商也可以，密钥按 kind 兜底保留）
+  $("in-name").value = c.name || "";
+  $("in-kind").value = c.kind || "web";
+  $("in-kind").disabled = PROTECTED_KINDS.includes(c.kind);  // 内置供应商不可改类型
+  $("in-timeout").value = c.timeout ?? "";
+  kindChanged();
+
+  if (c.kind === "web") {
+    const acc = c.account || {};
+    $("in-mobile").value = acc.mobile || "";
+    $("in-email").value = acc.email || "";
+    setSecretPlaceholder("in-password", acc.password, "未设置密码");
+    setSecretPlaceholder("in-token", acc.token, "未设置 token");
+    setSecretPlaceholder("in-device", acc.device_id, "未设置 device_id");
+    const g = c.guard || {};
+    $("in-guard-enabled").checked = g.enabled !== false;
+    $("in-guard-min").value = g.min_interval ?? 10;
+    $("in-guard-upload").value = g.upload_interval ?? 45;
+    $("in-guard-jitter").value = g.jitter_ratio ?? 0.25;
+    $("in-guard-risk").value = g.risk_cooldown ?? 300;
+    $("in-guard-hour").value = g.max_per_hour ?? 200;
+    $("in-guard-day").value = g.max_per_day ?? 800;
+    $("in-guard-budget").value = g.prompt_budget ?? 28000;
+  } else if (c.kind === "official") {
+    setSecretPlaceholder("in-api-key", c.api_key, "未设置 API Key");
+    $("in-base-url").value = c.base_url || "https://api.deepseek.com/v1";
+  } else if (c.kind === "mobilework") {
+    $("in-port-file").value = c.port_file || "~/.mobilework/model-proxy-port";
+    $("in-upstream-key").value = c.upstream_api_key || "proxy";
+  }
+  $("ch-edit-msg").textContent = "";
+  $("ch-editor").scrollIntoView({behavior: "smooth"});
+}
+
+async function deleteChannel(cid) {
+  const c = (channelsDraft || []).find(x => x.id === cid);
+  if (c && PROTECTED_KINDS.includes(c.kind)) {
+    toast("内置供应商不可删除（可改名或停用）", true);
+    return;
+  }
+  if (!await askConfirm("确认删除供应商 " + cid + "？\n（仅从配置移除，保存后生效）",
+    {title: "删除供应商", okText: "删除", danger: true})) return;
+  channelsDraft = (channelsDraft || []).filter(x => x.id !== cid);
+  channelsDraft.forEach((c, i) => { c.priority = i + 1; });
+  if (modelPoolDraft) {
+    modelPoolDraft.forEach(m => {
+      m.providers = (m.providers || []).filter(c => c !== cid);
+    });
+  }
+  if (editingCid === cid) cancelEdit();
+  $("probe-cid").innerHTML = channelsDraft.map(c =>
+    `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`).join("");
+  renderChannelList();
+  renderResourcePool();
+  toast("已从草稿移除 " + cid + "，点击右上「保存全部配置」生效");
+}
+
+function cancelEdit() {
+  $("ch-editor").style.display = "none";
+  editingCid = null;
+}
+
+function kindChanged() {
+  const k = $("in-kind").value;
+  ["web", "official", "mobilework"].forEach(t => {
+    $("kind-" + t).style.display = (t === k) ? "" : "none";
+  });
+  if (k === "web" && $("in-timeout").value === "") $("in-timeout").value = 180;
+  if (k === "official" && $("in-timeout").value === "") $("in-timeout").value = 120;
+  if (k === "mobilework" && $("in-timeout").value === "") $("in-timeout").value = 600;
+  if (k === "official" && $("in-base-url").value === "") $("in-base-url").value = "https://api.deepseek.com/v1";
+  if (k === "mobilework" && $("in-port-file").value === "") $("in-port-file").value = "~/.mobilework/model-proxy-port";
+}
+
+function collectChannel() {
+  const cid = $("in-cid").value.trim();
+  const kind = $("in-kind").value;
+  const old = (channelsDraft || []).find(x => x.id === editingCid);
+  const ch = {
+    id: cid,
+    kind: kind,
+    name: $("in-name").value.trim() || cid,
+    // 优先级与启停由列表控件维护，编辑弹窗不再覆盖
+    priority: old ? (old.priority ?? 5) : (channelsDraft.length + 1),
+    enabled: old ? old.enabled !== false : true,
+    timeout: $("in-timeout").value ? parseFloat($("in-timeout").value) : undefined,
+  };
+  if (kind === "web") {
+    const acc = {};
+    const mob = $("in-mobile").value.trim(), em = $("in-email").value.trim();
+    if (mob) acc.mobile = mob;
+    if (em) acc.email = em;
+    // 敏感字段（password/token/device_id）留空=后端 merge 保留旧值
+    if ($("in-password").value.trim()) acc.password = $("in-password").value.trim();
+    if ($("in-token").value.trim()) acc.token = $("in-token").value.trim();
+    if ($("in-device").value.trim()) acc.device_id = $("in-device").value.trim();
+    ch.account = acc;
+    ch.guard = {
+      enabled: $("in-guard-enabled").checked,
+      min_interval: parseFloat($("in-guard-min").value) || 10,
+      upload_interval: parseFloat($("in-guard-upload").value) || 45,
+      jitter_ratio: parseFloat($("in-guard-jitter").value) || 0.25,
+      risk_cooldown: parseInt($("in-guard-risk").value) || 300,
+      max_per_hour: parseInt($("in-guard-hour").value) || 200,
+      max_per_day: parseInt($("in-guard-day").value) || 800,
+      prompt_budget: parseInt($("in-guard-budget").value) || 28000,
+    };
+  } else if (kind === "official") {
+    if ($("in-api-key").value.trim()) ch.api_key = $("in-api-key").value.trim();
+    ch.base_url = $("in-base-url").value.trim() || "https://api.deepseek.com/v1";
+  } else if (kind === "mobilework") {
+    ch.port_file = $("in-port-file").value.trim() || "~/.mobilework/model-proxy-port";
+    ch.upstream_api_key = $("in-upstream-key").value.trim() || "proxy";
+  }
+  return ch;
+}
+
+function saveChannel() {
+  const ch = collectChannel();
+  if (!ch.id) { toast("请填写供应商 ID", true); return; }
+  const idx = channelsDraft.findIndex(x => x.id === editingCid);
+  if (editingCid && idx >= 0) {
+    const oldId = editingCid;
+    channelsDraft[idx] = ch;
+    // 改名同步更新资源池的供应商引用
+    if (oldId !== ch.id && modelPoolDraft) {
+      modelPoolDraft.forEach(m => {
+        m.providers = (m.providers || []).map(c => c === oldId ? ch.id : c);
+      });
+      if (autoRouterDraft) {
+        (autoRouterDraft.candidates || []).forEach(c => {
+          c.providers = (c.providers || []).map(cid => cid === oldId ? ch.id : cid);
+        });
+        $("cfg-auto-candidates").value = autoCandidatesText();
+      }
+    }
+  } else {
+    // 新增时若 id 撞上已存在，视为编辑该供应商
+    const dup = channelsDraft.findIndex(x => x.id === ch.id);
+    if (dup >= 0) channelsDraft[dup] = ch;
+    else channelsDraft.push(ch);
+  }
+  // 按优先级排序
+  channelsDraft.sort((a, b) => (a.priority || 10) - (b.priority || 10));
+  channelsDraft.forEach((c, i) => { c.priority = i + 1; });
+  $("probe-cid").innerHTML = channelsDraft.map(c =>
+    `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`).join("");
+  renderChannelList();
+  renderResourcePool();
+  toast("供应商 " + ch.id + " 已加入草稿，点击「保存全部配置」生效");
+  cancelEdit();
+}
+
+// ==================== 资源池 ====================
+
+const PROVIDER_STATE_LABEL = {
+  ok: "正常", disabled: "已禁用", cooling: "风控冷却", open: "熔断中",
+  half_open: "半开探测", unreachable: "不可用", unknown: "未配置"
+};
+
+function providerStateOf(cid) {
+  const r = providerRuntime[cid] || {};
+  return {state: r.state || "unknown", detail: r.detail || ""};
+}
+
+// 能力口径与 capabilityBadges 一致：旧配置 multimodal:true 等同于 text+image。
+function hasImageCap(m) {
+  const caps = Array.isArray(m.capabilities) && m.capabilities.length
+    ? m.capabilities : (m.multimodal === true ? ["text", "image"] : ["text"]);
+  return caps.includes("image");
+}
+
+// 一个模型可能挂多个供应商：取其中最快的一次作为它的代表耗时。
+// 空值（未调用、探测关闭）不参与排序，统一排到末尾。
+function modelLatencyOf(m) {
+  const rows = modelHealthState[m.id] || [];
+  let best = null;
+  for (const r of rows) {
+    if (!r || r.latency == null) continue;   // Number(null) 是 0，先挡掉空值
+    const v = Number(r.latency);
+    if (Number.isFinite(v) && v >= 0 && (best === null || v < best)) best = v;
+  }
+  return best;
+}
+
+function latencyTag(m) {
+  const v = modelLatencyOf(m);
+  if (v == null) return "";
+  const rows = modelHealthState[m.id] || [];
+  const src = rows.find(r => r && r.latency != null && Number(r.latency) === v);
+  const label = src && src.latency_source === "probe" ? "极小探测" : "真实调用";
+  return `<span class="latency-tag" title="${esc(label)}平均响应 ${v}s；「响应快优先」按此排序">${v.toFixed(2)}s</span>`;
+}
+
+// 排序改的是草稿顺序（即真实池顺序），保存全部配置后生效。
+// 同分组内保持原顺序，避免同分模型被洗牌。
+function sortPoolBy(mode) {
+  if (!modelPoolDraft || !mode) return;
+  if (mode === "dynamic") {
+    if (!window.dynamicSortEnabled) {
+      const sel = $("pool-sort");
+      if (sel) sel.value = "manual";
+      toast("动态排序未启用：请先在基础设置里开启并保存", true);
+      return;
+    }
+    renderResourcePool();
+    toast("已显示动态运行时顺序（不改写手工配置）");
+    return;
+  }
+  if (mode === "manual") return;
+  const indexed = modelPoolDraft.map((m, i) => ({m, i}));
+  if (mode === "image") {
+    indexed.sort((a, b) => (hasImageCap(b.m) ? 1 : 0) - (hasImageCap(a.m) ? 1 : 0)
+      || a.i - b.i);
+  } else if (mode === "latency") {
+    indexed.sort((a, b) => {
+      const la = modelLatencyOf(a.m), lb = modelLatencyOf(b.m);
+      if (la == null && lb == null) return a.i - b.i;
+      if (la == null) return 1;
+      if (lb == null) return -1;
+      return la - lb || a.i - b.i;
+    });
+  } else {
+    return;
+  }
+  modelPoolDraft = indexed.map(x => x.m);
+  renderResourcePool();
+  toast(mode === "image"
+    ? "已按图形能力优先排序，保存全部配置后生效"
+    : "已按响应快慢排序，保存全部配置后生效");
+}
+
+function resetPoolSort() {
+  const sel = $("pool-sort");
+  if (sel) sel.value = "manual";
+}
+
+// 动态调整是运行时视图：用 overview 算出的顺序展示，但不改 modelPoolDraft。
+// 每个条目保留它在草稿里的下标，所有按钮仍然操作手工底座。
+function poolViewItems() {
+  const list = modelPoolDraft || [];
+  const sel = $("pool-sort");
+  if (!sel || sel.value !== "dynamic" || !(window.dynamicSortEnabled)) {
+    return list.map((m, i) => ({m, i}));
+  }
+  const ids = (window.dynamicRows || []).map(r => r.id);
+  const rank = {};
+  ids.forEach((id, i) => { if (!(id in rank)) rank[id] = i; });
+  return list.map((m, i) => ({m, i}))
+    .sort((a, b) => (rank[a.m.id] ?? 1e6) - (rank[b.m.id] ?? 1e6) || a.i - b.i);
+}
+
+function dynamicTierTag(m) {
+  const sel = $("pool-sort");
+  if (!sel || sel.value !== "dynamic" || !window.dynamicSortEnabled) return "";
+  const row = (window.dynamicRows || []).find(r => r.id === m.id);
+  if (!row || !row.tiers) return "";
+  const q = row.tiers.quality, s = row.tiers.speed;
+  const qLabel = {0: "优质", 1: "良好", 2: "偏低", 3: "观察"}[q] || "观察";
+  const sLabel = {0: "快", 1: "中", 2: "慢", 3: "无样本"}[s] || "无样本";
+  const tip = `运行时档位：质量=${qLabel} · 速度=${sLabel}；同档保持手工顺序`;
+  return `<span class="latency-tag" title="${esc(tip)}">动态 ${qLabel}/${sLabel}</span>`;
+}
+
+function renderResourcePool() {
+  const box = $("pool-list");
+  const view = poolViewItems();
+  $("pool-list-empty").style.display = view.length ? "none" : "";
+  box.innerHTML = view.map(({m, i}, pos) => {
+    const provs = m.providers || [];
+    // 只有一个供应商时不显示 ×：删掉它等于把模型打成"未指定供应商"，
+    // 该模型随即对 /v1/models 隐身且调用报未登记。想停用用左侧开关，想删用「移除」。
+    const removable = provs.length > 1;
+    const chips = provs.map(cid => {
+      const st = providerStateOf(cid);
+      const label = PROVIDER_STATE_LABEL[st.state] || st.state;
+      const tip = st.detail ? `：${st.detail}` : "";
+      const x = removable
+        ? `<button title="从该模型移除此供应商" onclick="removeProvider(${i}, '${esc(cid)}')">×</button>`
+        : "";
+      return `<span class="chip st-${esc(st.state)}" title="${esc(cid)}${esc(tip)}">${esc(cid)}<span class="st-note"> · ${esc(label)}</span>${x}</span>`;
+    }).join("");
+    return `<div class="pool-item" draggable="true" data-index="${i}"
+      ondragstart="poolDragStart(event, ${i})" ondragover="poolDragOver(event, ${i})"
+      ondragleave="poolDragLeave(event)" ondrop="poolDrop(event, ${i})"
+      ondragend="poolDragEnd(event)">
+      <span class="drag-handle" title="拖动排序">⋮⋮</span>
+      <label class="switch" style="margin:0">
+        <input type="checkbox" ${m.enabled === false ? "" : "checked"}
+          onchange="togglePoolModel(${i}, this.checked)">
+      </label>
+      <span class="pool-id mono">${esc(m.id)}</span>
+      ${modelHealthBadge(m.id)}
+      ${modelHealthRate(m)}
+      ${latencyTag(m)}
+      ${dynamicTierTag(m)}
+      <span class="row-label">供应商：</span>
+      <span class="row-providers">${chips || '<span style="color:var(--muted);font-size:12px">未指定供应商</span>'}</span>
+      <span class="row-label">能力：</span>
+      <span class="row-caps">${capabilityBadges(m)}</span>
+      <span style="margin-left:auto;display:flex;gap:6px">
+        <button class="btn-ghost btn-sm" onclick="movePool(${i}, -1)" ${pos === 0 ? "disabled" : ""}>▲</button>
+        <button class="btn-ghost btn-sm" onclick="movePool(${i}, 1)" ${pos === view.length - 1 ? "disabled" : ""}>▼</button>
+        <button class="btn-ghost btn-sm" title="重新实测该模型能力（会发极小请求）" onclick="recheckPoolCapabilities(${i})">重测能力</button>
+        <button class="btn-danger btn-sm" onclick="removePoolModel(${i})">移除</button>
+      </span>
+    </div>`;
+  }).join("");
+  renderChannelList();  // 供应商列表的模型列从资源池派生，池变动后同步刷新
+}
+
+let draggingPoolIndex = null;
+
+function poolDragStart(e, i) {
+  draggingPoolIndex = i;
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/plain", String(i));
+  e.target.classList.add("dragging");
+}
+
+function poolDragOver(e, i) {
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  e.currentTarget.classList.add("dragover");
+}
+
+function poolDragLeave(e) {
+  e.currentTarget.classList.remove("dragover");
+}
+
+function poolDragEnd(e) {
+  e.target.classList.remove("dragging");
+  document.querySelectorAll(".pool-item").forEach(x => x.classList.remove("dragover"));
+}
+
+function poolDrop(e, i) {
+  e.preventDefault();
+  const from = draggingPoolIndex;
+  draggingPoolIndex = null;
+  if (from == null || from === i || !modelPoolDraft) return;
+  const [item] = modelPoolDraft.splice(from, 1);
+  modelPoolDraft.splice(i, 0, item);
+  resetPoolSort();
+  renderResourcePool();
+  toast("资源池顺序已调整，保存全部配置后生效");
+}
+
+function movePool(i, delta) {
+  const list = modelPoolDraft || [];
+  const j = i + delta;
+  if (j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  resetPoolSort();
+  renderResourcePool();
+  toast("资源池顺序已调整，保存全部配置后生效");
+}
+
+function togglePoolModel(i, checked) {
+  if (modelPoolDraft && modelPoolDraft[i]) modelPoolDraft[i].enabled = checked;
+}
+
+const MODEL_CAP_LABEL = {text: "文本", image: "图形", audio: "音频", video: "视频"};
+
+function capabilityBadges(m) {
+  let caps = m.capabilities;
+  if (!Array.isArray(caps) || !caps.length) {
+    caps = m.multimodal === true ? ["text", "image"] : ["text"];  // 兼容旧配置
+  }
+  const order = ["text", "image", "audio", "video"];
+  return caps.slice().sort((a, b) => order.indexOf(a) - order.indexOf(b))
+    .map(c => {
+      let tip = "模型能力：" + (MODEL_CAP_LABEL[c] || c);
+      if (c === "image" && m.image_data_uri === false) tip += "（仅 http(s) 图片 URL）";
+      return `<span class="cap cap-${esc(c)}" title="${esc(tip)}">${esc(MODEL_CAP_LABEL[c] || c)}</span>`;
+    }).join("");
+}
+
+function removeProvider(i, cid) {
+  if (!modelPoolDraft || !modelPoolDraft[i]) return;
+  const provs = modelPoolDraft[i].providers || [];
+  if (provs.length <= 1) {
+    // 兜底：不允许把模型剔成"未指定供应商"——那种状态既不可调用也不该出现在列表里
+    toast("该模型只有一个供应商，移除后模型将不可用；请改用「移除」删除模型", true);
+    return;
+  }
+  modelPoolDraft[i].providers = provs.filter(c => c !== cid);
+  renderResourcePool();
+}
+
+function removePoolModel(i) {
+  if (!modelPoolDraft) return;
+  modelPoolDraft.splice(i, 1);
+  renderResourcePool();
+  toast("已从资源池移除，保存全部配置后生效");
+}
+
+// ==================== 模型检测 ====================
+
+async function probeModels() {
+  const cid = $("probe-cid").value;
+  if (!cid) { toast("请先选择供应商", true); return; }
+  activateCfgTab("pool");  // 结果区在资源池便签里，任何入口都先切过去
+  $("probe-note").textContent = "检测中（official 走上游 /models，mobilework 探本地代理，web 用内置清单）...";
+  $("probe-error").style.display = "none";
+  $("probe-body").innerHTML = "";
+  $("probe-result").style.display = "";
+  try {
+    const d = await api("/admin/api/channels/" + encodeURIComponent(cid) + "/models/probe",
+      {method: "POST"});
+    probeResults = d.models || [];
+    $("probe-note").textContent = d.note || "";
+    if (d.error) {
+      $("probe-error").style.display = "";
+      $("probe-error").textContent = "提示：" + d.error;
+    }
+    if (!probeResults.length) {
+      $("probe-body").innerHTML = '<tr><td colspan="6" class="empty">未检测到模型</td></tr>';
+      return;
+    }
+    $("probe-body").innerHTML = probeResults.map((m, i) => `<tr>
+      <td><input type="checkbox" class="probe-check" data-index="${i}" checked></td>
+      <td class="mono">${esc(m.id)}</td>
+      <td><span class="badge info">${esc(cid)}</span></td>
+      <td>${m.context_length ? m.context_length.toLocaleString() : "-"}</td>
+      <td>${esc(m.source || "-")}</td>
+      <td>${esc(m.desc || "")}</td>
+    </tr>`).join("");
+  } catch (e) {
+    $("probe-error").style.display = "";
+    $("probe-error").textContent = "检测失败：" + e.message;
+    probeResults = [];
+  }
+}
+
+function quickProbe(cid) {
+  $("probe-cid").value = cid;
+  // 检测结果是异步渲染的，等它出来再滚动，否则元素还是 display:none，滚不动
+  probeModels().then(() =>
+    $("probe-result").scrollIntoView({behavior: "smooth", block: "center"}));
+}
+
+function toggleProbeAll(checked) {
+  document.querySelectorAll(".probe-check").forEach(x => { x.checked = checked; });
+}
+
+async function addProbedToPool() {
+  const cid = $("probe-cid").value;
+  const picked = Array.from(document.querySelectorAll(".probe-check"))
+    .filter(x => x.checked).map(x => probeResults[parseInt(x.dataset.index)])
+    .filter(Boolean);
+  if (!picked.length) { toast("请先勾选要加入的模型", true); return; }
+  modelPoolDraft = modelPoolDraft || [];
+  let added = 0, updated = 0;
+  const fresh = [];
+  picked.forEach(m => {
+    const found = modelPoolDraft.find(x => x.id === m.id);
+    if (found) {
+      found.providers = found.providers || [];
+      if (!found.providers.includes(cid)) { found.providers.push(cid); updated++; }
+      if (found.enabled === false) found.enabled = true;
+    } else {
+      const entry = {id: m.id, providers: [cid], enabled: true};
+      modelPoolDraft.push(entry);
+      fresh.push(entry);
+      added++;
+    }
+  });
+  renderResourcePool();
+  if (!fresh.length) {
+    toast(`已更新 ${updated} 个供应商；保存全部配置后生效`);
+    return;
+  }
+  toast(`已加入 ${added} 个模型，正在实测能力...`);
+  for (const item of fresh) await detectPoolCapabilities(item, false, false);
+  renderResourcePool();
+  toast(`已加入 ${added} 个模型，更新 ${updated} 个供应商；保存全部配置后生效`);
+}
+
+// 首次加入 / 显式重测时才探测能力；周期性模型检测不调用。
+async function detectPoolCapabilities(item, force, notify) {
+  const cid = (item.providers || [])[0];
+  if (!cid) return null;
+  let r = null;
+  try {
+    r = await api("/admin/api/model-pool/capabilities", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({model: item.id, cid, force: !!force, persist: true}),
+    });
+    if (r.ok && Array.isArray(r.capabilities)) {
+      item.capabilities = r.capabilities;
+      if (notify) {
+        const label = r.capabilities.map(c => MODEL_CAP_LABEL[c] || c).join("/");
+        toast(r.cached ? `能力已有记录，未重复探测：${label}`
+          : `能力实测完成：${label}${r.persisted ? "（已保存）" : ""}`);
+      }
+    } else if (notify) {
+      toast(r.detail || "能力检测未成功", true);
+    }
+  } catch (e) {
+    if (notify) toast("能力检测失败: " + e.message, true);
+  }
+  return r;
+}
+
+function recheckPoolCapabilities(i) {
+  const item = modelPoolDraft && modelPoolDraft[i];
+  if (!item) return;
+  detectPoolCapabilities(item, true, true).then(() => renderResourcePool());
+}
+
+function buildConfigPayload() {
+  const pfx = $("cfg-pfx").value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+  const mhRate = parseFloat($("cfg-mh-min-rate").value);
+  const [host, portStr] = $("cfg-hostport").value.split(":");
+  autoRouterDraft = {
+    enabled: $("cfg-auto-enabled").value === "true",
+    id: $("cfg-auto-id").value.trim() || "auto-router",
+    strategy: $("cfg-auto-strategy").value,
+    rotation_scope: $("cfg-auto-scope").value,
+    affinity_window: Math.max(0, parseFloat($("cfg-auto-affinity").value) || 0) * 60,
+    candidates: parseAutoCandidates($("cfg-auto-candidates").value),
+  };
+  return {
+    host: (host || "127.0.0.1").trim(),
+    port: parseInt(portStr || "8090") || 8090,
+    keys: $("cfg-keys").value.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+    require_key: $("cfg-require-key").value === "true",
+    public_prefixes: pfx.length ? pfx : ["/v1/", "/healthz"],
+    listen_networks: $("cfg-networks").value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean),
+    admin_auth: {
+      username: $("cfg-admin-user").value.trim() || "admin",
+      password: $("cfg-admin-pwd").value.trim(),
+    },
+    pool: {
+      fail_threshold: parseInt($("cfg-fail-threshold").value) || 3,
+      cooldown: parseInt($("cfg-cooldown").value) || 300,
+      half_open_probes: parseInt($("cfg-half-open").value) || 1,
+      affinity_window: parseFloat($("cfg-affinity").value) ?? 15,
+      prefer_official: $("cfg-prefer-official").value === "true",
+    },
+    channels: channelsDraft || [],
+    model_pool: modelPoolDraft || [],
+    auto_router: autoRouterDraft,
+    health_check: {
+      enabled: $("cfg-hc-enabled").value === "true",
+      interval: Math.max(10, parseInt($("cfg-hc-interval").value) || 30),
+      fail_threshold: Math.max(1, parseInt($("cfg-hc-fail").value) || 2),
+      ok_threshold: Math.max(1, parseInt($("cfg-hc-ok").value) || 2),
+      auto_disable: $("cfg-hc-auto-disable").value === "true",
+    },
+    model_health: {
+      enabled: $("cfg-mh-enabled").value === "true",
+      interval: Math.max(30, parseInt($("cfg-mh-interval").value) || 300),
+      catalog_check: $("cfg-mh-catalog").value === "true",
+      min_calls: Math.max(1, parseInt($("cfg-mh-min-calls").value) || 5),
+      min_success_rate: Number.isFinite(mhRate)
+        ? Math.min(1, Math.max(0, mhRate)) : 0.6,
+      auto_disable_missing: $("cfg-mh-auto-missing").value === "true",
+      auto_disable_failing: $("cfg-mh-auto-failing").value === "true",
+      probe: {
+        enabled: $("cfg-mh-probe-enabled").value === "true",
+        max_tokens: Math.max(1, parseInt($("cfg-mh-probe-tokens").value) || 1),
+        timeout: Math.max(1, parseInt($("cfg-mh-probe-timeout").value) || 10),
+      },
+    },
+    quiet_hours: {
+      enabled: $("cfg-quiet-enabled").value === "true",
+      ranges: $("cfg-quiet-ranges").value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean),
+    },
+    dynamic_sort: {
+      enabled: $("cfg-dyn-enabled").value === "true",
+      window_minutes: Math.max(1, parseInt($("cfg-dyn-window").value) || 30),
+      rebalance_cooldown: Math.max(0, parseInt($("cfg-dyn-cooldown").value) || 0),
+      health_high: Math.max(1, parseFloat($("cfg-dyn-high").value) || 95),
+      health_low: Math.max(0, parseFloat($("cfg-dyn-low").value) || 70),
+      lead_ratio: Math.max(0, parseFloat($("cfg-dyn-lead").value) || 0),
+      observation_every: Math.max(1, parseInt($("cfg-dyn-observation").value) || 5),
+      quiet_freeze: $("cfg-dyn-quiet-freeze").value === "true",
+      preferred_models: $("cfg-dyn-preferred").value.split(/[,，\s]+/)
+        .map(s => s.trim()).filter(Boolean),
+    },
+    reasoning_repair: {
+      enabled: $("cfg-rr-enabled").value === "true",
+    },
+  };
+}
+
+async function saveAll() {
+  try {
+    const payload = buildConfigPayload();
+    $("cfg-save-msg").textContent = "保存中...";
+    const r = await api("/admin/api/config", {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    $("cfg-msg-box").innerHTML = `<div class="okbox">✓ ${esc(r.message)}</div>`;
+    $("cfg-save-msg").textContent = "";
+    toast(r.message);
+    if (r.restart_required) {
+      toast("⚠ 部分变更需重启进程生效", true);
+    }
+    loadConfig();
+    loadOverview();
+  } catch (e) {
+    $("cfg-msg-box").innerHTML = `<div class="errbox">✗ 保存失败：${esc(e.message)}</div>`;
+    $("cfg-save-msg").textContent = "";
+    toast("保存失败: " + e.message, true);
+  }
+}
+
+// 定时刷新
+setInterval(() => {
+  if (!sessionInfo || !sessionInfo.authenticated) return;
+  const active = document.querySelector(".tab.active");
+  if (!active) return;
+  if (active.dataset.page === "overview") loadOverview();
+  if (active.dataset.page === "recent") loadRecent();
+  if (active.dataset.page === "logs" && $("auto-refresh").checked) loadLogs();
+}, 3000);
+
+initSession();
+</script>
+</body>
+</html>
