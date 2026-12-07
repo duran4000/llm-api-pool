@@ -19,6 +19,7 @@
   failing       成功率低于阈值（默认只告警，不自动停用）
   unverified    无权威清单也无调用样本
   probe_failed  极小探测失败（开启探测时拦截）
+  offline       模型未就绪/离线（如 "This model is not ready."，始终拦截）
 
 配置段（config.model_health）：
   enabled              bool    默认 True
@@ -46,6 +47,21 @@ SAMPLE_MAX = 2000
 # 也自动失效，避免状态永久卡在「额度已用尽」。
 QUOTA_STATE_TTL = 6 * 3600
 
+# 模型离线标注的有效期。离线是「服务暂时没加载/没起来」，加载完成后下一次
+# 成功调用或极小探测会立刻解除；TTL 只兜底没有新证据的长时间场景。
+OFFLINE_STATE_TTL = 30 * 60
+
+# 真实调用样本的新鲜度：超过此时长后，极小探测不再被旧样本屏蔽，
+# 让「之前能用、现在离线」的模型能被探测发现。与 probe_ttl 同量级。
+CALL_FRESH_TTL = 10 * 60
+
+# 模型离线/未就绪：本地模型服务（strata 等）还没把权重加载好时返回
+# "This model is not ready."；这是模型当前不可用，不是网络故障也不是额度。
+OFFLINE_ERROR_HINTS = (
+    "not ready", "not loaded", "not loading", "not available",
+    "模型未加载", "模型未就绪", "模型加载中", "未就绪",
+)
+
 # 额度/限流类错误：账户本周期的配额用完，不是模型本身坏了。
 # 这类失败不能进健康度分子分母，否则额度恢复后健康度被历史失败永久拖低
 # （MiniMax 每 5 小时限额，实测会返回「Token Plan 用量上限 (2056)」）。
@@ -60,6 +76,12 @@ def is_quota_exhausted(error):
     """错误文本是否属于额度/限流耗尽（区别于网络错误、模型下架）。"""
     s = str(error or "").lower()
     return any(h in s for h in QUOTA_ERROR_HINTS) if s else False
+
+
+def is_model_offline(error):
+    """错误文本是否属于模型未就绪/离线（本地模型服务尚未加载权重等）。"""
+    s = str(error or "").lower()
+    return any(h in s for h in OFFLINE_ERROR_HINTS) if s else False
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -233,7 +255,7 @@ class ModelHealth:
         额度耗尽（如 MiniMax 每 5 小时限额）不是模型不健康：既不计入健康度
         分子分母，也不进滑动窗口，避免额度恢复后历史失败永久拖低评分。
         """
-        if not ok and is_quota_exhausted(error):
+        if not ok and (is_quota_exhausted(error) or is_model_offline(error)):
             return
         key = (model, cid)
         h = self._health.setdefault(key, {"ok": 0, "total": 0})
@@ -256,12 +278,26 @@ class ModelHealth:
         with self._lock:
             s = self._calls.get(key)
             if s is None:
-                s = {"ok": 0, "fail": 0, "quota_fail": 0, "last_error": "",
-                     "last_latency": 0.0, "latency_sum": 0.0, "latency_n": 0}
+                s = {"ok": 0, "fail": 0, "quota_fail": 0, "offline_fail": 0,
+                     "last_error": "", "last_latency": 0.0,
+                     "latency_sum": 0.0, "latency_n": 0,
+                     "last_call_at": 0.0, "offline_at": 0.0,
+                     "quota_active": False, "offline_active": False}
                 self._calls[key] = s
+            now = time.time()
+            s["last_call_at"] = now
             quota = (not ok) and is_quota_exhausted(error)
+            offline = (not ok) and not quota and is_model_offline(error)
             if ok:
                 s["ok"] += 1
+            elif offline:
+                # 模型未就绪：单独计数，不进 fail / 成功率和健康度分母，
+                # 避免模型加载完成后被历史离线失败永久拖低评分。
+                s["offline_fail"] = int(s.get("offline_fail") or 0) + 1
+                s["last_error"] = str(error or "")[:200]
+                s["offline_active"] = True
+                s["offline_at"] = now
+                s["quota_active"] = False
             elif quota:
                 # 额度耗尽不是模型失败：单独计数，不进 fail / 成功率分母。
                 s["quota_fail"] = int(s.get("quota_fail") or 0) + 1
@@ -273,7 +309,9 @@ class ModelHealth:
                 s["last_error"] = str(error or "")[:200]
                 s["quota_active"] = False
             if ok:
-                s["quota_active"] = False  # 额度恢复：下一次成功即解除标注
+                # 下一次成功即解除额度与离线标注（模型已加载完成）。
+                s["quota_active"] = False
+                s["offline_active"] = False
             lat = round(float(latency or 0), 3)
             s["last_latency"] = lat
             # 响应快慢按真实调用的平均耗时算；失败样本也计入（超时/报错就是慢）。
@@ -337,10 +375,13 @@ class ModelHealth:
                     if cat.get("authoritative") and not cat.get("present"):
                         continue  # 权威清单已下架，不用再花 token 探
                     calls = self._calls.get((model, cid)) or {}
-                    if (model, cid) in self._calls and not calls.get("quota_active"):
-                        continue  # 真实调用比极小探测更可信
-                    # 额度标注期间允许探测复核（仍受冷却限制）：额度恢复后
-                    # 若没有新真实调用，只有探测能证明它已恢复。
+                    recent = (model, cid) in self._calls and (
+                        time.time() - float(calls.get("last_call_at") or 0) < CALL_FRESH_TTL)
+                    if recent and not calls.get("quota_active") \
+                            and not calls.get("offline_active"):
+                        continue  # 新鲜的真实调用比极小探测更可信
+                    # 真实调用过期后重新探测：模型可能在最后一次调用之后才离线；
+                    # 额度/离线标注期间也允许探测复核，证明它已恢复。
                     prev = self._probe.get((model, cid)) or {}
                     if not force and time.time() - float(prev.get("checked_at") or 0) < probe_ttl:
                         continue  # 后台轮询冷却，避免每轮都花钱
@@ -390,10 +431,23 @@ class ModelHealth:
         with self._lock:
             self._probe[(model, cid)] = info
             if info["ok"]:
-                # 探测成功即证明额度已恢复，无需等下一条真实调用来解除标注。
+                # 探测成功即证明额度/离线已恢复，无需等下一条真实调用解除标注。
                 calls = self._calls.get((model, cid))
                 if calls is not None:
                     calls["quota_active"] = False
+                    calls["offline_active"] = False
+            elif is_model_offline(info.get("detail")):
+                # 探测也报未就绪：同步标注，避免被历史成功率判成正常。
+                calls = self._calls.get((model, cid))
+                if calls is not None:
+                    calls["offline_active"] = True
+                    calls["offline_at"] = time.time()
+                    calls["last_error"] = info["detail"][:200]
+                    calls["offline_fail"] = int(calls.get("offline_fail") or 0) + 1
+            else:
+                calls = self._calls.get((model, cid))
+                if calls is not None:
+                    calls["offline_active"] = False
             self._bump_health_locked(model, cid, bool(info["ok"]),
                                      info.get("latency") or 0,
                                      error=info.get("detail", ""))
@@ -422,10 +476,20 @@ class ModelHealth:
                            and now - float(probe.get("checked_at") or 0) <= QUOTA_STATE_TTL)
         quota_active = bool(calls.get("quota_active")) and (
             now - float(calls.get("quota_at") or 0) <= QUOTA_STATE_TTL)
+        offline_probe = bool(probe and not probe.get("ok")
+                             and is_model_offline(probe.get("detail"))
+                             and now - float(probe.get("checked_at") or 0) <= OFFLINE_STATE_TTL)
+        offline_active = bool(calls.get("offline_active")) and (
+            now - float(calls.get("offline_at") or 0) <= OFFLINE_STATE_TTL)
 
+        # 模型未就绪必须压过历史成功率：4 次成功 + 1 次 not ready 仍然是
+        # 当前不可用，不能因为「成功率 75%」被判成正常。TTL 到期自动失效。
+        if offline_probe or offline_active:
+            detail = (probe or {}).get("detail") or (calls.get("last_error") or "模型未就绪")
+            state, reason = "offline", str(detail)[:200]
         # 额度耗尽既不是模型坏，也不是网络故障：单独标注，选路仍避开它，
         # 但不进健康度 / 成功率统计，额度恢复后无需重置即可回到正常评分。
-        if quota_probe or quota_active:
+        elif quota_probe or quota_active:
             # 额度恢复后下一次成功会清掉 quota_active，状态自然回到正常。
             detail = (probe or {}).get("detail") or (calls.get("last_error") or "额度已用尽")
             state, reason = "quota_exhausted", str(detail)[:200]
@@ -461,7 +525,7 @@ class ModelHealth:
         return {
             "model": model, "cid": cid, "state": state, "reason": reason,
             "calls": n, "ok": int(calls.get("ok", 0)), "fail": int(calls.get("fail", 0)),
-            "quota_fail": quota_n,
+            "quota_fail": quota_n, "offline_fail": int(calls.get("offline_fail") or 0),
             "success_rate": round(rate * 100, 1) if rate is not None else None,
             "health_rate": round(health_ok / health_total * 100, 1) if health_total else None,
             "health_ok": health_ok, "health_total": health_total,
@@ -486,7 +550,8 @@ class ModelHealth:
             s = self._states.get(key)
             return dict(s) if s else {
                 "model": key[0], "cid": key[1], "state": "unverified",
-                "reason": "尚未检测", "calls": 0, "ok": 0, "fail": 0, "quota_fail": 0,
+                "reason": "尚未检测", "calls": 0, "ok": 0, "fail": 0,
+                "quota_fail": 0, "offline_fail": 0,
                 "success_rate": None, "health_rate": None,
                 "health_ok": 0, "health_total": 0,
                 "latency": None, "latency_source": None,
@@ -519,6 +584,9 @@ class ModelHealth:
         if not self.cfg.get("enabled", True):
             return True
         state = self.state_for(model, cid).get("state")
+        # 模型未就绪是硬不可用（本地权重还没加载完），选它必然失败。
+        if state == "offline":
+            return False
         if state == "missing" and self.cfg.get("auto_disable_missing", True):
             return False
         if state == "failing" and self.cfg.get("auto_disable_failing", False):

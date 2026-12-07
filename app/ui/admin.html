@@ -1138,14 +1138,16 @@ const QUIET_DEFAULT = {enabled: false, ranges: ["23:00-07:00"]};
 let modelHealthState = {};   // model -> [状态行]，由 overview / 手工检测填充
 
 const MODEL_STATE_LABEL = {ok: "正常", missing: "已下架", failing: "成功率低",
-  unverified: "未验证", probe_failed: "探测失败", quota_exhausted: "额度已用尽"};
+  unverified: "未验证", probe_failed: "探测失败", quota_exhausted: "额度已用尽",
+  offline: "模型未就绪"};
 const MODEL_STATE_CLS = {ok: "ok", missing: "err", failing: "warn",
-  unverified: "info", probe_failed: "err", quota_exhausted: "warn"};
+  unverified: "info", probe_failed: "err", quota_exhausted: "warn", offline: "err"};
 
 function modelHealthBadge(model) {
   const rows = modelHealthState[model] || [];
   if (!rows.length) return '<span class="badge info" style="font-size:11px">未检测</span>';
-  const rank = {ok: 0, unverified: 1, quota_exhausted: 2, probe_failed: 2, failing: 3, missing: 4};
+  const rank = {ok: 0, unverified: 1, quota_exhausted: 2, probe_failed: 2,
+    failing: 3, missing: 4, offline: 5};
   let worst = rows[0];
   for (const r of rows) {
     if ((rank[r.state] ?? 0) > (rank[worst.state] ?? 0)) worst = r;

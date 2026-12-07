@@ -427,14 +427,23 @@ max_tokens 重试一次**。`clamp_output_tokens` 按 context 比例压 max_toke
    `kind=web` 一律跳过——绝不为了探测触发网页桥接风控。后台轮询按
    `max(interval, 300)` 秒冷却，手工检测 `force=True` 强制重探。
 
-状态：`ok / missing / failing / unverified / probe_failed`。综合顺序为
-**权威清单下架 > 成功率不达标 > 有样本即 ok > 探测失败 > 清单存在 > 探测成功 > 未验证**；
-权威下架优先于成功调用记录；有真实成功样本时不再用极小探测推翻。
+状态：`ok / missing / failing / unverified / probe_failed / quota_exhausted / offline`。综合顺序为
+**模型未就绪 > 额度耗尽 > 权威清单下架 > 成功率不达标 > 有样本即 ok > 探测失败 > 清单存在 > 探测成功 > 未验证**；
+权威下架优先于成功调用记录；有新鲜真实成功样本（10 分钟内）时不再用极小探测推翻。
+
+**模型未就绪（offline）**：本地模型服务（strata 等）权重没加载完会返回
+`This model is not ready.`。这是当前不可用，不是网络抖动也不是额度问题：
+- 识别为独立状态并**无条件硬拦截**（`is_model_usable` 返回 False，动态选路 `SINK_STATES` 沉底），
+  压过历史成功率——4 次成功 + 1 次 not ready 就是不可用，不能显示正常。
+- 与额度一样不计入健康度 / 成功率分母，单独记 `offline_fail`；加载完成后下一次成功调用
+  或极小探测成功立即解除，不用重置统计；没有新证据时 30 分钟 TTL 自动失效。
+- **别把「真实调用样本」当永久免探测金牌**：`last_call_at` 超过 `CALL_FRESH_TTL`（10 分钟）
+  后允许探测复核，否则模型在最后一次成功调用之后才离线的话，状态页永远看不见。
 
 - **拦截口径**：`ChannelPool.is_model_usable(model, cid)` 串在 `available()` /
   `pool_providers_for()` / `aggregate_models()` 三处；`missing` 默认拦截，
   `failing` 默认只告警（`auto_disable_failing=false`）；开启极小探测时 `probe_failed`
-  也拦截。整体 `enabled=false` 一律放行。
+  也拦截；`offline` 无条件拦截（跟配置开关无关）。整体 `enabled=false` 一律放行。
 - **配置热重载**：`apply_config()` 调 `update_config()` 并立即 `judge_all()`，新阈值不用等下一轮。
 - **线程**：启动后先在后台线程跑一轮清单核对（不花 token，极小探测默认关闭），
   让健康度指标开箱有数；网络请求不阻塞服务就绪。`judge_all()` 在启动时先把已有统计判一遍，

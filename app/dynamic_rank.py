@@ -45,9 +45,10 @@ DEFAULT_CONFIG = {
 }
 
 # 这些模型级状态属于硬门槛，无论分数多高都沉底。
-SINK_STATES = ("missing", "failing", "probe_failed", "quota_exhausted")
+SINK_STATES = ("missing", "failing", "probe_failed", "quota_exhausted", "offline")
 STATE_LABEL = {"missing": "清单已下架", "failing": "持续失败",
-               "probe_failed": "极小探测失败", "quota_exhausted": "额度已用尽"}
+               "probe_failed": "极小探测失败", "quota_exhausted": "额度已用尽",
+               "offline": "模型未就绪"}
 MODALITY_LABEL = {"image": "图形", "audio": "音频", "video": "视频"}
 
 
