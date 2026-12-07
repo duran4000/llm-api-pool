@@ -41,7 +41,13 @@ except ImportError:
 HERE = os.path.dirname(os.path.abspath(__file__))
 TRAY_PY = os.path.abspath(__file__)
 APP_DIR = os.path.join(HERE, "app")
-CONFIG_PATH = os.path.join(HERE, "config.json")
+sys.path.insert(0, APP_DIR)
+from config_paths import logs_dir, resolve_config_path  # noqa: E402
+
+# 托盘与服务共用同一路径解析：用户目录优先，旧项目目录只作兼容来源。
+CONFIG_PATH, CONFIG_MIGRATE_NOTE = resolve_config_path(HERE)
+if CONFIG_MIGRATE_NOTE:
+    print("[INFO] " + CONFIG_MIGRATE_NOTE)
 
 APP_NAME = "LLMApiPool"
 
@@ -80,9 +86,11 @@ def _client_host(host):
 HEALTH_URL = "http://%s:%d/healthz" % (_client_host(BRIDGE_HOST), BRIDGE_PORT)
 ADMIN_URL = "http://%s:%d/admin" % (_client_host(BRIDGE_HOST), BRIDGE_PORT)
 
-LOG_DIR = os.path.join(HERE, "logs")
-LOG_PATH = os.path.join(LOG_DIR, "pool.log")
+LOG_DIR = str(logs_dir())
 ERR_PATH = os.path.join(LOG_DIR, "pool.err.log")
+# 老布局的访问日志：用户已要求清理，但服务运行时 Windows 不允许删除；
+# 托盘重启时旧进程已停，在这里删掉（仅当日志目录确实已迁到用户目录）。
+LEGACY_POOL_LOG = os.path.join(HERE, "logs", "pool.log")
 TRAY_LOG = os.path.join(HERE, "tray.log")
 
 
@@ -180,10 +188,12 @@ class BridgeService:
         # --no-proxy-headers 必须保留：uvicorn 默认信任来自回环的 X-Forwarded-For，
         # 会把 request.client.host 改成客户端自带的假 IP（trae-cn 的 AhaNet 就带），
         # 导致网段白名单把本地请求判成外部 -> 404，业务日志也记不到。
+        # --no-access-log：pool.log 里 93% 是 /healthz 与 /admin/api/overview 轮询，
+        # 业务请求明细已在 logs/recent_requests.json（固定 200 条），无需重复记。
         return [py, "-u", "-m", "uvicorn",
                 "app:app", "--host", host, "--port", str(port),
                 "--app-dir", APP_DIR, "--log-level", "info",
-                "--no-proxy-headers"]
+                "--no-access-log", "--no-proxy-headers"]
 
     def start(self):
         with self.lock:
@@ -192,11 +202,21 @@ class BridgeService:
             if not os.path.isdir(APP_DIR) or not os.path.isfile(os.path.join(APP_DIR, "app.py")):
                 return False, "找不到 app/app.py"
             os.makedirs(LOG_DIR, exist_ok=True)
+            # 删旧 pool.log：此时旧进程已停；若日志目录仍是项目目录就不动它。
+            if (os.path.normcase(os.path.abspath(LEGACY_POOL_LOG))
+                    != os.path.normcase(os.path.abspath(LOG_DIR))
+                    and os.path.isfile(LEGACY_POOL_LOG)):
+                try:
+                    os.unlink(LEGACY_POOL_LOG)
+                    log("已清理旧 pool.log")
+                except OSError as exc:
+                    log("旧 pool.log 清理失败：%s" % exc)
             creationflags = 0
             creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
             creationflags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            # 访问日志已禁用，stdout 没有内容；应用日志继续走 stderr -> pool.err.log。
             try:
-                fout = open(LOG_PATH, "a", encoding="utf-8")
+                fout = subprocess.DEVNULL
                 ferr = open(ERR_PATH, "a", encoding="utf-8")
             except OSError:
                 fout = ferr = subprocess.DEVNULL

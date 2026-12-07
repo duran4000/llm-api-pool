@@ -16,6 +16,7 @@
 """
 import os
 import sys
+import time
 import types
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
@@ -434,6 +435,50 @@ def test_quota_exhausted_not_counted():
         s3 = mh3.state_for("m1", "a")
         check("探测额度失败标注状态", s3["state"] == "quota_exhausted", s3)
         check("探测额度失败不进健康度", s3["health_total"] == 0, s3)
+    finally:
+        model_health.probe_channel = orig
+
+    # 卡死回归：额度恢复后若没有新真实调用，旧标注/旧探测不能永久钉住状态。
+    mh5 = ModelHealth({"min_calls": 3})
+    mh5.record_call("m2", "a", False, qerr)
+    check("新额度标注生效", mh5.state_for("m2", "a")["state"] == "quota_exhausted",
+          mh5.state_for("m2", "a"))
+    with mh5._lock:
+        mh5._calls[("m2", "a")]["quota_at"] = time.time() - model_health.QUOTA_STATE_TTL - 60
+    mh5.judge_all()  # 生产里由定时 check_all 重判
+    check("过期标注自动失效", mh5.state_for("m2", "a")["state"] != "quota_exhausted",
+          mh5.state_for("m2", "a"))
+
+    mh6 = ModelHealth({"min_calls": 3, "probe": {"enabled": True, "max_tokens": 1}})
+    with mh6._lock:
+        mh6._probe[("m3", "a")] = {"ok": False, "detail": qerr,
+                                   "checked_at": time.time() - model_health.QUOTA_STATE_TTL - 60}
+    check("过期探测不触发额度标注",
+          mh6.state_for("m3", "a")["state"] != "quota_exhausted",
+          mh6.state_for("m3", "a"))
+
+    # 额度标注期间允许探测复核，探测成功即解除（无需等新真实调用）。
+    orig = model_health.probe_channel
+    model_health.probe_channel = lambda ch: {
+        "models": [{"id": "m1", "source": "upstream"}], "error": ""}
+    try:
+        a = MemAdapter("a")
+        pool = make_pool(a)
+        holder = [pool]
+        mh7 = ModelHealth({"catalog_check": False,
+                           "probe": {"enabled": True, "max_tokens": 1}},
+                          get_pool=lambda: holder[0],
+                          get_config=lambda: {"channels": [{"id": "a"}]})
+        pool.model_health = mh7
+        mh7.record_call("m1", "a", False, qerr)
+        with mh7._lock:
+            mh7._probe[("m1", "a")] = {"ok": False, "detail": qerr,
+                                       "checked_at": time.time()}
+        mh7.check_all(force=True)
+        s7 = mh7.state_for("m1", "a")
+        check("探测成功解除额度标注", s7["state"] == "ok", s7)
+        check("解除后 quota_active 清空", not mh7._calls[("m1", "a")].get("quota_active"),
+              mh7._calls[("m1", "a")])
     finally:
         model_health.probe_channel = orig
 

@@ -1,7 +1,7 @@
 """
 llm-api-pool 应用入口
 ====================
-装配配置：加载 config.json -> 构建通道 -> 构建池子 -> 挂载 FastAPI。
+装配配置：加载配置（用户目录优先，兼容项目目录）-> 构建通道 -> 构建池子 -> 挂载 FastAPI。
 启动前自检并打印通道拓扑。
 
 支持管理页「配置热重载」：apply_config() 会在不重启进程的前提下重建池子、
@@ -19,6 +19,7 @@ PROJECT_DIR = APP_DIR.parent  # 项目根目录（config.json 与 README 约定�
 sys.path.insert(0, str(APP_DIR))
 
 from common import setup_logging, RecentBuffer  # noqa: E402
+from config_paths import resolve_config_path, resolve_logs_dir  # noqa: E402
 from token_ledger import TokenLedger  # noqa: E402
 from client_origin import OriginResolver  # noqa: E402
 from pool import ChannelPool  # noqa: E402
@@ -41,13 +42,20 @@ def apply_reasoning_repair(cfg):
     _official.REASONING_REPAIR_ENABLED = bool(
         (cfg.get("reasoning_repair") or {}).get("enabled", False))
     return _official.REASONING_REPAIR_ENABLED
+# 运行时日志统一放用户目录，项目目录旧 logs/ 只在迁移失败时兜底。
+LOGS_DIR, LOGS_MIGRATE_NOTE = resolve_logs_dir(PROJECT_DIR)
+if LOGS_MIGRATE_NOTE:
+    log.info(LOGS_MIGRATE_NOTE)
 # 最近请求记录（管理页展示）：落盘到 logs/，重启后自动续上。
-RECENT_BUFFER = RecentBuffer(path=PROJECT_DIR / "logs" / "recent_requests.json")
+RECENT_BUFFER = RecentBuffer(path=LOGS_DIR / "recent_requests.json")
 # Token 历史累计账本：只记 token，与 pool 解耦，热重载/重启都不清零。
-TOKEN_LEDGER = TokenLedger(path=PROJECT_DIR / "logs" / "token_ledger.json")
+TOKEN_LEDGER = TokenLedger(path=LOGS_DIR / "token_ledger.json")
 STARTED_AT = time.time()
 
-CONFIG_PATH = Path(os.environ.get("LLM_POOL_CONFIG", PROJECT_DIR / "config.json"))
+CONFIG_PATH, CONFIG_MIGRATE_NOTE = resolve_config_path(PROJECT_DIR)
+# 管理页保存、网关封禁回写都走这个路径；旧项目目录配置只在迁移失败时兜底。
+if CONFIG_MIGRATE_NOTE:
+    log.info(CONFIG_MIGRATE_NOTE)
 
 # ---------------------------------------------------------------- 配置
 

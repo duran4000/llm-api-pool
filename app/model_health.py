@@ -41,6 +41,11 @@ from model_probe import probe_channel
 SAMPLE_TTL = 3600
 SAMPLE_MAX = 2000
 
+# 额度标注的有效期（覆盖 MiniMax 的 5 小时限额窗口 + 余量）。
+# 额度是账户级周期问题：即使一直没有新真实调用来解除标注，超过这个时长
+# 也自动失效，避免状态永久卡在「额度已用尽」。
+QUOTA_STATE_TTL = 6 * 3600
+
 # 额度/限流类错误：账户本周期的配额用完，不是模型本身坏了。
 # 这类失败不能进健康度分子分母，否则额度恢复后健康度被历史失败永久拖低
 # （MiniMax 每 5 小时限额，实测会返回「Token Plan 用量上限 (2056)」）。
@@ -262,6 +267,7 @@ class ModelHealth:
                 s["quota_fail"] = int(s.get("quota_fail") or 0) + 1
                 s["last_error"] = str(error or "")[:200]
                 s["quota_active"] = True   # 最近一次结果是额度失败
+                s["quota_at"] = time.time()
             else:
                 s["fail"] += 1
                 s["last_error"] = str(error or "")[:200]
@@ -330,8 +336,11 @@ class ModelHealth:
                     cat = self._catalog.get((model, cid)) or {}
                     if cat.get("authoritative") and not cat.get("present"):
                         continue  # 权威清单已下架，不用再花 token 探
-                    if (model, cid) in self._calls:
+                    calls = self._calls.get((model, cid)) or {}
+                    if (model, cid) in self._calls and not calls.get("quota_active"):
                         continue  # 真实调用比极小探测更可信
+                    # 额度标注期间允许探测复核（仍受冷却限制）：额度恢复后
+                    # 若没有新真实调用，只有探测能证明它已恢复。
                     prev = self._probe.get((model, cid)) or {}
                     if not force and time.time() - float(prev.get("checked_at") or 0) < probe_ttl:
                         continue  # 后台轮询冷却，避免每轮都花钱
@@ -380,6 +389,11 @@ class ModelHealth:
                     "latency": None}
         with self._lock:
             self._probe[(model, cid)] = info
+            if info["ok"]:
+                # 探测成功即证明额度已恢复，无需等下一条真实调用来解除标注。
+                calls = self._calls.get((model, cid))
+                if calls is not None:
+                    calls["quota_active"] = False
             self._bump_health_locked(model, cid, bool(info["ok"]),
                                      info.get("latency") or 0,
                                      error=info.get("detail", ""))
@@ -401,12 +415,17 @@ class ModelHealth:
         n = int(calls.get("ok", 0)) + int(calls.get("fail", 0))
         rate = (float(calls["ok"]) / n) if n else None
         quota_n = int(calls.get("quota_fail") or 0)
+        now = time.time()
+        # 额度证据必须新鲜：旧探测/旧标注不能永久把状态钉在额度耗尽上。
         quota_probe = bool(probe and not probe.get("ok")
-                           and is_quota_exhausted(probe.get("detail")))
+                           and is_quota_exhausted(probe.get("detail"))
+                           and now - float(probe.get("checked_at") or 0) <= QUOTA_STATE_TTL)
+        quota_active = bool(calls.get("quota_active")) and (
+            now - float(calls.get("quota_at") or 0) <= QUOTA_STATE_TTL)
 
         # 额度耗尽既不是模型坏，也不是网络故障：单独标注，选路仍避开它，
         # 但不进健康度 / 成功率统计，额度恢复后无需重置即可回到正常评分。
-        if quota_probe or calls.get("quota_active"):
+        if quota_probe or quota_active:
             # 额度恢复后下一次成功会清掉 quota_active，状态自然回到正常。
             detail = (probe or {}).get("detail") or (calls.get("last_error") or "额度已用尽")
             state, reason = "quota_exhausted", str(detail)[:200]

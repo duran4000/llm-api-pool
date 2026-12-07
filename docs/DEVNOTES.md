@@ -21,8 +21,8 @@ copy config.example.json config.json   # 填通道凭据
 | 方式 | 命令 / 操作 | 说明 |
 |---|---|---|
 | 托盘 | 双击 `启动托盘.bat` | 推荐。系统托盘字母 L 图标，右键菜单可开关机自启、重启/退出服务 |
-| 前台 | `python -m uvicorn app:app --app-dir app --host 127.0.0.1 --port 8090 --no-proxy-headers` | 调试用 |
-| 后台 | `start.bat` | 后台 + pid 防重，日志在 `logs\pool.log` |
+| 前台 | `python -m uvicorn app:app --app-dir app --host 127.0.0.1 --port 8090 --no-access-log --no-proxy-headers` | 调试用 |
+| 后台 | `start.bat` | 后台 + pid 防重，应用日志在 `logs\pool.err.log` |
 
 健康检查：`curl http://127.0.0.1:8090/healthz`
 
@@ -515,6 +515,24 @@ max_tokens 重试一次**。`clamp_output_tokens` 按 context 比例压 max_toke
 
 ## 4. 配置体系（config_editor.py）
 
+配置路径由 `app/config_paths.py` 统一解析，托盘（`tray.py`）和服务（`app/app.py`）共用：
+
+1. `LLM_POOL_CONFIG` 显式指定的文件（最高优先级，便携部署/测试）；
+2. 用户配置目录 `config.json`：Windows `%APPDATA%/llm-api-pool`，其它平台
+   `$XDG_CONFIG_HOME/llm-api-pool` 或 `~/.config/llm-api-pool`；`LLM_POOL_CONFIG_HOME` 可覆盖目录；
+3. 项目根目录 `config.json`：老布局兼容；仅当用户目录没有配置时，首次运行复制过去（不删原件）。
+
+用户目录已有配置时绝不覆盖；用户目录不可写则退回项目目录并在日志说明原因。
+管理页保存、网关封禁回写都走 `app.state.config_path`，因此改的是用户目录那份。
+旧项目目录那份副本迁移后不再被读写，**别再手工编辑它**，否则下次重启看不到改动。
+
+日志目录同规则：`config_home()/logs`，`LLM_POOL_LOGS_DIR` 可单独覆盖；首次启动
+复制旧 `logs/`，之后每次启动把旧目录里 mtime 更新的文件补过去（覆盖"改完代码、
+还没重启"那段时间老进程继续写的统计），用户副本更新时绝不回退。
+`app.py`、`tray.py`、`routes.py`、`rc_trace.py`、`chain_fail_trace.py`、
+`adapters/official.py` 全部走 `config_paths.logs_dir()`，不再各自拼项目路径。
+旧的 `pool.log` 不往用户目录搬，托盘重启时在旧进程已停的前提下清理它。
+
 ### 4.1 config.json 结构
 
 ```jsonc
@@ -649,6 +667,12 @@ max_tokens 重试一次**。`clamp_output_tokens` 按 context 比例压 max_toke
   explorer 一旦重启（崩溃/手动重启/装驱动），图标会消失但托盘进程仍活着——
   刷新循环每 3 秒用 Toolhelp32 快照比对 `explorer.exe` PID，检测到变化即重新
   `NIM_ADD` 注册图标，图标自动回来，无需手动重启托盘。
+- **访问日志默认关闭**：所有启动命令都带 `--no-access-log`。旧的 `pool.log` 里
+  93% 是 `/healthz` 与管理页 `/admin/api/overview` 轮询；业务请求的模型/供应商/
+  状态/错误已在 `logs/recent_requests.json`（固定 200 条），无需重复写。旧文件保留
+  不删，但重启后不再增长；要临时看原始 HTTP 行，手动用 `--access-log` 起前台进程。
+  另注意 uvicorn 默认 access 行**不带时间戳**，本来也不适合定位"几点几分"的问题；
+  真要按时间排障，看带时间戳的 `pool.err.log` 与请求历史的 `time` 字段。
 - **X-Forwarded-For 必须禁用**：所有启动命令都得带 `--no-proxy-headers`。uvicorn 默认
   信任来自回环的 XFF，客户端（如 trae-cn 的 AhaNet 加速层）自带一个公网 IPv6 的
   `X-Forwarded-For`，会把 `request.client.host` 改写掉，网段白名单于是把本地请求判成
@@ -661,7 +685,7 @@ max_tokens 重试一次**。`clamp_output_tokens` 按 context 比例压 max_toke
   连接表 TTL 0.75s、进程名
   按 PID 缓存 10s，失败静默降级为 `-`。经过本地代理时显示的是代理进程，不是最终
   客户端进程；远端进程名系统层面无法获取。
-- **服务管理**：子进程 `pythonw -u -m uvicorn app:app --app-dir app --host X --port Y --no-proxy-headers`，
+- **服务管理**：子进程 `pythonw -u -m uvicorn app:app --app-dir app --host X --port Y --no-access-log --no-proxy-headers`，
   host/port 每次**重读 config.json**（管理页改端口后托盘也能跟上）。
   退出 = 终止子进程 + 若端口仍被占则 `taskkill`（含非自己拉起的旧进程）。
 - **开机自启**：HKCU `...\CurrentVersion\Run` 写入
@@ -679,7 +703,7 @@ C:\Python314\python.exe tests\test_dynamic_rank.py    # 27 PASS（四层排序/�
 C:\Python314\python.exe tests\test_auto_router.py     # 48 PASS（虚拟 auto 配置/列表/选路/能力过滤/data URI 分流/熔断轮换/HTTP 端到端/选路可观测）
 C:\Python314\python.exe tests\test_health_monitor.py  # 40 PASS（迟滞/白名单过滤/不可达503/恢复清熔断/enabled 落地/健康度/安静时段）
 C:\Python314\python.exe tests\test_admin_auth.py      # 25 PASS（登录/会话/改密失效）
-C:\Python314\python.exe tests\test_launch_flags.py    # 3 PASS（启动参数含 --no-proxy-headers）
+C:\Python314\python.exe tests\test_launch_flags.py    # 6 PASS（启动参数含 --no-access-log / --no-proxy-headers）
 C:\Python314\python.exe tests\test_client_origin.py   # 9 PASS（本机进程名/外部 IP 归因）
 C:\Python314\python.exe tests\test_model_health.py    # 63 PASS（清单核对/成功率/探测默认关/探失败拦截/冷却/对外列表/健康度/响应耗时/安静时段）
 C:\Python314\python.exe tests\test_quiet_gate.py     # 18 PASS（跨天/多区间/边界/坏配置按未启用/describe）
@@ -700,8 +724,9 @@ C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/
 - **模型突然从 `/v1/models` 消失**：先看供应商状态表的「可达性检测」列。显示「不可达」
   说明后台探测连续失败，修好网络后点「立即检测供应商」，连续两次成功即自动上线。
   若只是想观察不拦截，配置页把 `auto_disable` 关掉。
-- **配置被误改坏**：`config.json.bak` 是最近一次保存前的备份，可手动恢复。
-- **服务起不来**：查 `logs/pool.err.log`（托盘启动）或 `logs/pool.log`（start.bat）。
+- **配置被误改坏**：`config.json.bak` 是最近一次保存前的备份（与当前配置同目录，默认在用户配置目录），可手动恢复。
+- **服务起不来**：查 `logs/pool.err.log`（托盘/start.bat 的应用日志与启动异常）。
+  访问日志默认关闭，旧的 `logs/pool.log` 不再增长，排查请求请查管理页「请求历史」。
 
 ---
 
@@ -712,6 +737,8 @@ C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/
 - `prefer_official` 字段预留，当前选路未实际使用。
 - factory.py 预留 `openai` 通道 kind，尚未实现。
 - token 估算为启发式（CJK 1 字/token、其余 4 字符/token），非精确分词。
+- 配置与 `logs/` 都已迁到用户目录，删项目目录重新 clone 不会丢统计；但**换机器**
+  不会自动带过去，迁移到新机器仍需复制 `%APPDATA%\llm-api-pool` 整个目录。
 
 ### 3.10 风控冷却必须纵深防御（2026-12-02）
 - 现象：web 被上游禁言（`biz_code=5 user is muted`）后，服务一重启 `/v1/models`

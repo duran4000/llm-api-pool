@@ -17,7 +17,9 @@ import json
 import time
 from pathlib import Path
 
-RC_TRACE_PATH = Path(__file__).resolve().parent.parent / "logs" / "rc_trace.jsonl"
+from config_paths import logs_dir
+
+RC_TRACE_PATH = logs_dir() / "rc_trace.jsonl"
 
 
 def _as_text(x):

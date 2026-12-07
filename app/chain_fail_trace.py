@@ -12,7 +12,9 @@ import re
 import time
 from pathlib import Path
 
-CHAIN_FAIL_PATH = Path(__file__).resolve().parent.parent / "logs" / "chain_fail_trace.jsonl"
+from config_paths import logs_dir
+
+CHAIN_FAIL_PATH = logs_dir() / "chain_fail_trace.jsonl"
 
 # 上游错误里偶尔会带请求头/密钥，写盘前抹掉常见 key 形态
 _KEY_RE = re.compile(r"(sk-[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._-]{6,})", re.I)

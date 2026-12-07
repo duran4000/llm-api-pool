@@ -10,9 +10,12 @@
 # 安装依赖
 pip install -r requirements.txt
 
-# 准备配置
-copy config.example.json config.json
-# 编辑 config.json：
+# 准备配置（默认放用户目录，删掉/重新 clone 项目目录不会丢）
+# Windows: %APPDATA%\llm-api-pool\config.json
+# Linux/Mac: ~/.config/llm-api-pool/config.json
+if not exist "%APPDATA%\llm-api-pool" mkdir "%APPDATA%\llm-api-pool"
+copy config.example.json "%APPDATA%\llm-api-pool\config.json"
+# 编辑这个文件：
 #   - channels[0]（web）：填 DeepSeek 账号（mobile/password/device_id/token）
 #   - channels[1]（official）：填官方 API key
 #   - channels[2]（mobilework）：确认 MobileWork 端口文件路径
@@ -22,6 +25,25 @@ copy config.example.json config.json
 start.bat          # Windows 后台启动
 python app.py      # 前台启动
 ```
+
+## 配置文件位置
+
+配置默认放在用户目录，不在项目里，因此 `git pull`、删目录重新 clone 都不会冲掉密钥和模型配置：
+
+- Windows：`%APPDATA%\llm-api-pool\config.json`
+- Linux/Mac：`$XDG_CONFIG_HOME/llm-api-pool/config.json`（未设则 `~/.config/llm-api-pool/config.json`）
+- 便携部署：设 `LLM_POOL_CONFIG_HOME` 改整个目录，或设 `LLM_POOL_CONFIG` 直接指定单个文件（优先级最高）
+
+老版本放在项目根目录的 `config.json` 会在首次启动时**复制**到用户目录，原文件保留不删；
+用户目录已有配置时绝不覆盖。管理页保存、网关封禁回写都写用户目录那份。
+
+运行时日志也在同一个用户目录：`%APPDATA%\llm-api-pool\logs`（Linux/Mac 对应
+`~/.config/llm-api-pool/logs`），`LLM_POOL_LOGS_DIR` 可单独覆盖。token 账本、
+请求历史、诊断日志都放这里，**软件更新、删掉项目目录重建都不会丢统计**。
+旧项目 `logs/` 首次启动时复制过去、之后按时间戳补齐增量，确认无误后可手动删。
+
+访问日志默认关闭（`--no-access-log`）：旧的 `pool.log` 只有轮询噪音，业务请求明细看
+管理页「请求历史」即可；应用日志写 `pool.err.log`。旧 `pool.log` 会在托盘下次重启时自动清理。
 
 ## 客户端接入
 

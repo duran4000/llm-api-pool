@@ -20,6 +20,7 @@ from auto_router import request_modalities, has_data_uri_image
 from base import UpstreamError
 from client_origin import RESOLVER as DEFAULT_ORIGIN_RESOLVER
 from common import estimate_tokens, MODEL_CID_SEP, parse_model_ref
+from config_paths import logs_dir
 from model_health import is_quota_exhausted
 import rc_trace
 import chain_fail_trace
@@ -27,7 +28,7 @@ import chain_fail_trace
 router = APIRouter()
 
 LLM_POOL_CHUNK_ID = "chatcmpl-"  # 统一前缀（实际 id 由各通道/网关生成）
-REASONING_DIAG_PATH = Path(__file__).resolve().parent.parent / "logs" / "reasoning_diag.jsonl"
+REASONING_DIAG_PATH = logs_dir() / "reasoning_diag.jsonl"
 RC_TRACE_PATH = rc_trace.RC_TRACE_PATH
 CHAIN_FAIL_PATH = chain_fail_trace.CHAIN_FAIL_PATH
 

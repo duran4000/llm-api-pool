@@ -13,6 +13,7 @@ from pathlib import Path
 import requests  # curl_cffi.requests（兼容 requests API，支持 impersonate）
 
 from base import Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED
+from config_paths import logs_dir
 
 # 全局开关：是否在转发前补齐历史里缺失的 reasoning_content。
 # 诊断期默认关闭（让故障可复现、供 rc_trace 配对取证）；由 app.py 按 config
@@ -21,8 +22,8 @@ REASONING_REPAIR_ENABLED = False
 
 # 补齐观测日志：每次真实补齐追加一行，只记时间/条数/落点，绝不记正文或 token。
 # 与 routes 的 reasoning_diag.jsonl（只在报错时写）互补——后者无法证明「补齐发生过」。
-# 注意：本文件在 app/adapters/ 下，需回退三层才到项目根（与 routes.py 的 parent.parent 不同）。
-REPAIR_LOG_PATH = Path(__file__).resolve().parent.parent.parent / "logs" / "reasoning_repair.jsonl"
+# 日志目录统一由 config_paths 解析（用户目录优先）。
+REPAIR_LOG_PATH = logs_dir() / "reasoning_repair.jsonl"
 
 
 def _log_repair(model, n_repaired, n_messages):

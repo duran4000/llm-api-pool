@@ -1,5 +1,5 @@
 """
-启动参数回归测试：所有 uvicorn 启动入口必须禁用 X-Forwarded-For。
+启动参数回归测试：所有 uvicorn 启动入口必须禁用访问日志与 X-Forwarded-For。
 运行：C:/Python314/python.exe tests/test_launch_flags.py
 """
 import sys
@@ -27,6 +27,9 @@ def test_launch_flags():
     check("托盘启动禁用代理头", "--no-proxy-headers" in tray, "tray.py")
     check("start.bat 禁用代理头", "--no-proxy-headers" in bat, "start.bat")
     check("文档启动示例禁用代理头", "--no-proxy-headers" in docs, "DEVNOTES.md")
+    check("托盘启动禁用访问日志", "--no-access-log" in tray, "tray.py")
+    check("start.bat 禁用访问日志", "--no-access-log" in bat, "start.bat")
+    check("文档启动示例禁用访问日志", "--no-access-log" in docs, "DEVNOTES.md")
 
 
 if __name__ == "__main__":
