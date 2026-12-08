@@ -371,6 +371,22 @@ max_tokens 重试一次**。`clamp_output_tokens` 按 context 比例压 max_toke
 （context/6，下限 2048）。若 prompt 本身超 safe input（如 163712 > 161840），
 缩 max_tokens 无法解决——这是客户端会话太长，需缩短历史或换大上下文模型。
 
+#### 3.9.1 官方「消耗明细」的请求ID = x-msg-id（2026-12-08）
+
+MobileWork 引擎插件给本地模型代理写 `x-msg-id`（用户轮锚，`msg_<12hex><14base62>`），
+代理原样转发给官方网关，网关按它聚合 token——官方平台消耗明细里的「请求ID」就是它。
+经中转调用此前没带这个头，明细那一列为空。现在 `mobilework.new_msg_id()` 按同格式合成，
+`_forward()` 以 `x-msg-id` 发出；**一次客户端请求只生成一个 ID，preflight 重试沿用同一个**，
+否则一次请求会在明细里变成两条不同请求ID。
+
+`usage["_msg_id"]` 回传给 `routes._log_recent()`，写进请求历史的 `msg_id` 字段，
+管理页「请求历史」新增「请求ID」列（显示后 8 位，悬停看全值）——用它和官方明细一一对账。
+其他通道没有这个字段，显示 `-`。
+
+注意：`x-msg-id` 是**请求/轮次**单位，不是会话单位；不要为了「连续」去复用同一个 ID。
+本地代理还会接受 `x-mw-own-msg-id` / `x-mw-parent-msg-id`，但那是子代理场景的父轮归属，
+普通中转调用不需要带。
+
 ---
 
 ### 3.10 供应商可达性监测（health_monitor.py，2026-12-02 新增）

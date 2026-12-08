@@ -12,13 +12,39 @@ MobileWork 本地模型代理适配器
 import json
 import os
 import re
+import secrets
 import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 from base import Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED
+
+# 官方平台「消耗明细」的请求ID就是网关的 x-msg-id：MobileWork 引擎插件写这个头，
+# 本地模型代理原样转发给网关，网关按它聚合 token。经中转调用时此前没带这个头，
+# 明细里那一列就是空的。这里按引擎同格式合成，让两边能对账。
+# 格式：msg_<6字节时间戳+计数器 hex><14 位 base62 随机串>。
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_MSG_ID_LOCK = threading.Lock()
+_MSG_ID_TS = 0
+_MSG_ID_COUNTER = 0
+
+
+def new_msg_id():
+    """生成与 MobileWork 引擎同格式的轮次 ID（msg_ 前缀 + 12hex + 14base62）。"""
+    global _MSG_ID_TS, _MSG_ID_COUNTER
+    now = int(time.time() * 1000)
+    with _MSG_ID_LOCK:
+        if now != _MSG_ID_TS:
+            _MSG_ID_TS, _MSG_ID_COUNTER = now, 0
+        _MSG_ID_COUNTER += 1
+        counter = _MSG_ID_COUNTER
+    encoded = (now << 12) | (counter & 0xFFF)
+    hexpart = "".join("%02x" % ((encoded >> (40 - i * 8)) & 0xFF) for i in range(6))
+    rand = "".join(secrets.choice(_BASE62) for _ in range(14))
+    return "msg_%s%s" % (hexpart, rand)
 
 # 上游 preflight 拒绝信息解析：
 # "estimated 147378 prompt tokens exceeds the model's maximum safe input of
@@ -183,17 +209,22 @@ class MobileWorkAdapter(Adapter):
 
     # ---------------------------------------------------------------- 转发放置
 
-    def _forward(self, url, payload, stream):
-        """返回 (status, headers, resp_or_body)。stream=True 时返回响应对象供迭代。"""
+    def _forward(self, url, payload, stream, msg_id=""):
+        """返回 (status, headers, resp_or_body)。stream=True 时返回响应对象供迭代。
+
+        msg_id 作为 x-msg-id 交给本地代理，代理透传给官方网关；官方消耗明细
+        据此显示请求ID。preflight 重试必须复用同一个 ID，避免一次请求在明细里
+        出现两条不同请求ID。
+        """
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer %s" % self.upstream_api_key,
-                "Accept": "text/event-stream" if stream else "application/json",
-            },
-        )
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer %s" % self.upstream_api_key,
+            "Accept": "text/event-stream" if stream else "application/json",
+        }
+        if msg_id:
+            headers["x-msg-id"] = msg_id
+        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         resp = urllib.request.urlopen(req, timeout=self.timeout)
         headers = {k.lower(): v for k, v in resp.headers.items()}
         if stream:
@@ -215,10 +246,13 @@ class MobileWorkAdapter(Adapter):
         payload = dict(body)
         payload["model"] = upstream_model
         self._clamp_output_tokens(payload, ctx)
+        # 一次客户端请求 = 一个官方轮次ID；preflight 重试沿用同一个，
+        # 明细里不会因重试出现两条不同请求ID。
+        msg_id = new_msg_id()
 
         # 第一层 preflight 自适应（重试一次）
         try:
-            status, headers, result = self._forward(url, payload, stream)
+            status, headers, result = self._forward(url, payload, stream, msg_id)
             retried = False
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -230,7 +264,7 @@ class MobileWorkAdapter(Adapter):
                     and self._apply_preflight_adjustment(payload, detail, ctx)):
                 retried = True
                 try:
-                    status, headers, result = self._forward(url, payload, stream)
+                    status, headers, result = self._forward(url, payload, stream, msg_id)
                 except urllib.error.HTTPError as exc2:
                     raise UpstreamError(
                         UPSTREAM_UNAVAILABLE,
@@ -267,7 +301,8 @@ class MobileWorkAdapter(Adapter):
                 finally:
                     result.close()
 
-            return gen(), upstream_model, {"prompt_tokens": 0, "completion_tokens": 0}
+            return gen(), upstream_model, {"prompt_tokens": 0, "completion_tokens": 0,
+                                           "_msg_id": msg_id}
         else:
             try:
                 data = json.loads(result.decode("utf-8", "replace"))
@@ -279,4 +314,5 @@ class MobileWorkAdapter(Adapter):
             return data, upstream_model, {
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "completion_tokens": usage.get("completion_tokens"),
+                "_msg_id": msg_id,
             }

@@ -262,7 +262,7 @@
     </div>
     <div class="card" style="padding:0;overflow:hidden">
       <table>
-        <thead><tr><th>时间</th><th>来源程序</th><th>供应商</th><th>状态</th><th>模型</th><th>模态</th><th>跳过原因</th><th>Prompt</th><th>完成</th><th>耗时</th><th>错误</th></tr></thead>
+        <thead><tr><th>时间</th><th>来源程序</th><th>供应商</th><th>状态</th><th>模型</th><th>请求ID</th><th>模态</th><th>跳过原因</th><th>Prompt</th><th>完成</th><th>耗时</th><th>错误</th></tr></thead>
         <tbody id="recent-body"></tbody>
       </table>
       <div id="recent-pager" style="display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;padding:10px;border-top:1px solid var(--border)"></div>
@@ -1078,12 +1078,17 @@ function renderRecent(recent) {
     const skipTxt = briefLines.length
       ? `<div style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden" title="${esc(detailLines.join("\n"))}">${briefLines.slice(0, 3).join("<br>")}</div>`
       : '<span style="color:var(--muted)">-</span>';
+    // 官方消耗明细里的请求ID：MobileWork 通道才有，悬停看完整值便于两边对账。
+    const msgTxt = r.msg_id
+      ? `<span class="badge info" title="${esc(r.msg_id)} · 与官方平台消耗明细的请求ID一致">…${esc(r.msg_id.slice(-8))}</span>`
+      : '<span style="color:var(--muted)">-</span>';
     return `<tr${r.affinity_miss ? ' style="background:#fffbeb"' : ''}>
       <td class="mono">${esc(r.time)}</td>
       <td>${caller}</td>
       <td>${srcBadge}</td>
       <td>${st}</td>
       <td class="mono">${esc(r.model || "-")}${r.resolved ? '<br><span style="color:var(--muted);font-size:11px">→ ' + esc(r.resolved) + '</span>' : ""}</td>
+      <td>${msgTxt}</td>
       <td>${modTxt}</td>
       <td style="max-width:260px;word-break:break-all">${skipTxt}</td>
       <td class="mono" title="${r.tokens_estimated ? '上游未提供 usage，本地估算' : '上游实测'}">${r.tokens_estimated ? '≈' : ''}${r.prompt_tokens || 0}</td>
@@ -1091,7 +1096,7 @@ function renderRecent(recent) {
       <td class="mono">${r.latency == null ? "-" : r.latency + "s"}</td>
       <td style="max-width:240px;word-break:break-all">${esc(r.error || "") || '<span style="color:var(--muted)">-</span>'}</td>
     </tr>`;
-  }).join("") : '<tr><td colspan="11" class="empty">暂无请求记录</td></tr>';
+  }).join("") : '<tr><td colspan="12" class="empty">暂无请求记录</td></tr>';
 }
 
 async function loadRecent() {
@@ -1100,7 +1105,7 @@ async function loadRecent() {
     renderRecent(d.recent);
     $("recentUpdated").textContent = "更新于 " + new Date().toLocaleTimeString();
   } catch (e) {
-    $("recent-body").innerHTML = '<tr><td colspan="11" class="empty">加载失败：' + esc(e.message) + '</td></tr>';
+    $("recent-body").innerHTML = '<tr><td colspan="12" class="empty">加载失败：' + esc(e.message) + '</td></tr>';
   }
 }
 

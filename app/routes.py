@@ -442,8 +442,11 @@ async def chat_completions(request: Request):
     routing = chain_decision.get("routing") if is_virtual else None
 
     def _log_recent(source, ok, error="", prompt=0, completion=0, latency=0.0,
-                    resolved="", estimated=False):
+                    resolved="", estimated=False, msg_id=""):
         extra = {}
+        # MobileWork 的官方轮次ID：管理页与官方平台「消耗明细」按它一一对账。
+        if msg_id:
+            extra["msg_id"] = msg_id
         if routing:
             extra["modalities"] = routing.get("modalities") or ["text"]
             extra["data_uri"] = bool(routing.get("data_uri"))
@@ -613,7 +616,8 @@ async def chat_completions(request: Request):
                                         prompt=usage_seen["prompt_tokens"],
                                         completion=usage_seen["completion_tokens"],
                                         latency=latency, resolved=resolved,
-                                        estimated=estimated)
+                                        estimated=estimated,
+                                        msg_id=usage.get("_msg_id") or "")
                             # 时序诊断：本轮送出去的 assistant 指纹 + rc 长度。
                             # 用 content 拼回文本（多段）与空 tool_calls 算指纹，
                             # 与下一轮客户端发回的历史消息配对。
@@ -646,7 +650,8 @@ async def chat_completions(request: Request):
             _log_recent(cid, True,
                         prompt=usage.get("prompt_tokens") or 0,
                         completion=usage.get("completion_tokens") or 0,
-                        latency=latency, resolved=resolved)
+                        latency=latency, resolved=resolved,
+                        msg_id=usage.get("_msg_id") or "")
             try:
                 _msg = ((result or {}).get("choices") or [{}])[0].get("message") or {}
                 _v = rc_trace.response_view(_msg)
