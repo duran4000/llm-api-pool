@@ -564,8 +564,11 @@ def test_model_offline():
             }
             mh3._states[("m1", "a")] = mh3._judge_locked(("m1", "a"))
         before = a.calls
-        mh3.check_all(force=True)
+        mh3.check_all()  # 后台轮询：新鲜真实调用屏蔽探测
         check("新鲜真实调用屏蔽探测", a.calls == before, (before, a.calls))
+        # 手工检测 force=True 必须真的强制，不能被新鲜调用挡住（2026-12-09）。
+        mh3.check_all(force=True)
+        check("手工强制探测不被屏蔽", a.calls > before, (before, a.calls))
 
         # 旧真实调用样本过期后应重新探测（不再被永久屏蔽）。
         with mh3._lock:
@@ -586,6 +589,34 @@ def test_model_offline():
     check("离线选路有标签", "offline" in STATE_LABEL, STATE_LABEL)
 
 
+def test_fresh_call_overrides_stale_quota_probe():
+    """探测报 2056 后又成功调用：状态必须回到 ok（2026-12-09 卡死回归）。"""
+    qerr = "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)"
+    mh = ModelHealth({"min_calls": 3, "probe": {"enabled": True, "max_tokens": 1}})
+    with mh._lock:
+        mh._probe[("MiniMax-M3", "minimax")] = {
+            "ok": False, "detail": qerr, "checked_at": time.time(), "latency": None}
+    mh.judge_all()
+    # 没有真实调用：探测的额度失败独立生效。
+    s0 = mh.state_for("MiniMax-M3", "minimax")
+    check("新鲜额度探测无调用时标注", s0["state"] == "quota_exhausted", s0)
+
+    # 之后真实调用成功：check_all 也已跳过探测，判定必须同口径让探测失效。
+    for _ in range(3):
+        mh.record_call("MiniMax-M3", "minimax", True, latency=2.0)
+    s1 = mh.state_for("MiniMax-M3", "minimax")
+    check("成功调用压过旧额度探测", s1["state"] == "ok", s1)
+    check("真实成功率不受污染", s1["success_rate"] == 100.0, s1)
+
+    # 反向对照：真实调用过期后旧探测重新生效，守卫不是无脑放行。
+    with mh._lock:
+        mh._calls[("MiniMax-M3", "minimax")]["last_call_at"] = (
+            time.time() - model_health.CALL_FRESH_TTL - 60)
+    mh.judge_all()
+    s2 = mh.state_for("MiniMax-M3", "minimax")
+    check("调用过期后额度探测重新生效", s2["state"] == "quota_exhausted", s2)
+
+
 if __name__ == "__main__":
     test_config()
     test_calls()
@@ -595,6 +626,7 @@ if __name__ == "__main__":
     test_latency()
     test_quiet_and_reset()
     test_quota_exhausted_not_counted()
+    test_fresh_call_overrides_stale_quota_probe()
     test_model_offline()
     test_usable_and_pool()
     test_api_and_wiring()

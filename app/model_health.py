@@ -377,9 +377,11 @@ class ModelHealth:
                     calls = self._calls.get((model, cid)) or {}
                     recent = (model, cid) in self._calls and (
                         time.time() - float(calls.get("last_call_at") or 0) < CALL_FRESH_TTL)
-                    if recent and not calls.get("quota_active") \
+                    # force（手工检测）必须真的强制：绕过「新鲜调用屏蔽」与冷却，
+                    # 否则手工点「立即检测」对活跃模型根本不发探测，只是回显缓存。
+                    if not force and recent and not calls.get("quota_active") \
                             and not calls.get("offline_active"):
-                        continue  # 新鲜的真实调用比极小探测更可信
+                        continue  # 后台轮询：新鲜的真实调用比极小探测更可信
                     # 真实调用过期后重新探测：模型可能在最后一次调用之后才离线；
                     # 额度/离线标注期间也允许探测复核，证明它已恢复。
                     prev = self._probe.get((model, cid)) or {}
@@ -470,13 +472,19 @@ class ModelHealth:
         rate = (float(calls["ok"]) / n) if n else None
         quota_n = int(calls.get("quota_fail") or 0)
         now = time.time()
+        # check_all 对「有新鲜真实调用」的通道直接跳过探测（真实调用更可信），
+        # 判定必须同口径：新鲜真实调用存在时，此前那次探测结论不再参与判定。
+        # 否则探测报一次 2056 后，后续真实调用全成功也压不过它，而探测又被
+        # 跳过无法复核，状态卡在 quota_exhausted 直到 TTL 到期。
+        fresh_call = bool(calls.get("last_call_at")) and (
+            now - float(calls.get("last_call_at") or 0) < CALL_FRESH_TTL)
         # 额度证据必须新鲜：旧探测/旧标注不能永久把状态钉在额度耗尽上。
-        quota_probe = bool(probe and not probe.get("ok")
+        quota_probe = bool(probe and not probe.get("ok") and not fresh_call
                            and is_quota_exhausted(probe.get("detail"))
                            and now - float(probe.get("checked_at") or 0) <= QUOTA_STATE_TTL)
         quota_active = bool(calls.get("quota_active")) and (
             now - float(calls.get("quota_at") or 0) <= QUOTA_STATE_TTL)
-        offline_probe = bool(probe and not probe.get("ok")
+        offline_probe = bool(probe and not probe.get("ok") and not fresh_call
                              and is_model_offline(probe.get("detail"))
                              and now - float(probe.get("checked_at") or 0) <= OFFLINE_STATE_TTL)
         offline_active = bool(calls.get("offline_active")) and (
