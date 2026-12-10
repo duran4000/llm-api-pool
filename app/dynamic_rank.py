@@ -97,6 +97,29 @@ def is_preferred(model, cid="", cfg=None):
     return False
 
 
+def preferred_rank(model, cid="", cfg=None):
+    """组合在优先名单里的位次（从 0 起），不在名单返回 None。
+
+    is_preferred 只回答「在不在」，让位还需要「谁更靠前」：名单里 M3 排第 1、
+    auto 排第 4，钉住 auto 时 M3 恢复必须能让位。带 @供应商 的精确匹配那一对，
+    不带 @ 的认该模型所有供应商。
+    """
+    wanted = _norm_preferred((cfg or {}).get("preferred_models"))
+    if not wanted:
+        return None
+    m = str(model or "").strip().lower()
+    c = str(cid or "").strip().lower()
+    for i, raw in enumerate(wanted):
+        s = raw.lower()
+        if "@" in s:
+            pm, pc = s.rsplit("@", 1)
+            if pm == m and (not c or pc == c):
+                return i
+        elif s == m:
+            return i
+    return None
+
+
 def preferred_pairs_first(pairs, cfg=None):
     """稳定地把优先 (模型, adapter) 对提到前面，供非动态路径共用。"""
     items = list(pairs or [])

@@ -20,7 +20,7 @@ import threading
 
 from common import MODEL_CID_SEP
 from dynamic_rank import (DYNAMIC_RANKER, build_entry, is_preferred,
-                          preferred_pairs_first)
+                          preferred_pairs_first, preferred_rank)
 
 DEFAULT_ID = "auto-router"
 # 同一会话钉住（模型，供应商）的时长。默认 10 分钟：连续对话中用户读回复、
@@ -310,13 +310,21 @@ class AutoRouter:
             else:  # 兼容旧配置/旧内存里的纯 cid 钉住值
                 pm, pcid = "", str(pinned)
                 hit = next((e for e in entries if e[1].cid == pcid), None)
-            # 优先模型可用时，旧会话钉住的非优先组合必须让位；否则买套餐的
-            # 模型会被上一轮亲和挡住。优先组合之间仍保持粘滞，不会来回弹。
+            # 优先名单有顺序：钉住的组合若比「当前可用的最靠前优先组合」靠后，
+            # 必须让位，否则名单第 1 的模型恢复后会被上一轮钉住的第 4/5 位挡住。
+            # 位次相同（含都在名单且并列）保持粘滞，不来回弹。
             cfg = self._rank_config()
-            if (hit and any(is_preferred(m, a.cid, cfg) for m, a in entries)
-                    and not is_preferred(pm, pcid, cfg)):
-                trace["affinity_miss"] = "%s@%s（让位优先模型）" % (pm, pcid)
-                hit = None
+            if hit:
+                best_rank = None
+                for m, a in entries:
+                    r = preferred_rank(m, a.cid, cfg)
+                    if r is not None and (best_rank is None or r < best_rank):
+                        best_rank = r
+                pinned_rank = preferred_rank(pm, pcid, cfg)
+                if (best_rank is not None
+                        and (pinned_rank is None or pinned_rank > best_rank)):
+                    trace["affinity_miss"] = "%s@%s（让位优先模型）" % (pm, pcid)
+                    hit = None
             if hit:
                 entries = [hit] + [e for e in entries if e is not hit]
                 trace["pinned"] = hit[1].cid

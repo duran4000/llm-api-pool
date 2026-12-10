@@ -366,6 +366,52 @@ def main():
     check("优先组合之间仍保持会话粘滞",
           dz["chain_models"][0] == "m2" and dz["routing"].get("pinned_model") == "m2", dz)
 
+    # 优先名单有序：钉住排在后面的优先模型，要让位给名单更靠前且可用的模型。
+    # 复刻真实场景：M3 恢复后不能被上一轮钉住的 auto/coding（同样在名单里）挡住。
+    from dynamic_rank import preferred_rank
+    ordered_cfg = {"enabled": False,
+                   "preferred_models": ["m3@c", "m2@b", "auto@d"]}
+    ranker_order = DynamicRanker(ordered_cfg,
+                                 get_config=lambda: {"dynamic_sort": ordered_cfg})
+    po = ChannelPool([
+        MemAdapter("c", 1, ["m3"]),
+        MemAdapter("b", 2, ["m2"]),
+        MemAdapter("d", 3, ["auto"]),
+    ], model_pool=[
+        {"id": "m3", "providers": ["c"], "enabled": True},
+        {"id": "m2", "providers": ["b"], "enabled": True},
+        {"id": "auto", "providers": ["d"], "enabled": True},
+    ], auto_router_config=AUTO_CFG, dynamic_ranker=ranker_order)
+    check("优先名单位次可读", preferred_rank("m3", "c", ordered_cfg) == 0
+          and preferred_rank("auto", "d", ordered_cfg) == 2
+          and preferred_rank("非优先", "d", ordered_cfg) is None)
+    check("有序名单置顶最靠前的优先模型",
+          po.auto_router.build_chain("ord")["chain_models"][0] == "m3")
+    po.pin_key("auto-router|ord-sticky", ("auto", "d"))
+    dy2 = po.auto_router.build_chain("ord-sticky")
+    check("钉住后面的优先模型让位给更靠前的优先模型",
+          dy2["chain_models"][0] == "m3"
+          and "让位优先模型" in (dy2["routing"].get("affinity_miss") or ""), dy2)
+    # 反向对照：名单第 1 已被钉住时保持粘滞，不因名单里有其他模型来回弹。
+    po.pin_key("auto-router|ord-top", ("m3", "c"))
+    dz2 = po.auto_router.build_chain("ord-top")
+    check("钉住最靠前优先模型时保持粘滞",
+          dz2["chain_models"][0] == "m3" and dz2["routing"].get("pinned_model") == "m3", dz2)
+    # 反向对照：名单里更靠前的 M3/m2 都不可用，钉住的 auto 已是当前可用的最靠前
+    # 优先组合，不该让位给非优先模型。
+    po2 = ChannelPool([
+        MemAdapter("a", 1, ["m1"]),
+        MemAdapter("d", 3, ["auto"]),
+    ], model_pool=[
+        {"id": "m1", "providers": ["a"], "enabled": True},
+        {"id": "auto", "providers": ["d"], "enabled": True},
+    ], auto_router_config=AUTO_CFG, dynamic_ranker=ranker_order)
+    po2.pin_key("auto-router|ord-absent", ("auto", "d"))
+    dw = po2.auto_router.build_chain("ord-absent")
+    check("更靠前优先模型不可用时钉住不失效",
+          dw["chain_models"][0] == "auto"
+          and "让位优先模型" not in (dw["routing"].get("affinity_miss") or ""), dw)
+
     app_pf = FastAPI()
     app_pf.include_router(router)
     app_pf.state.pool = pp
