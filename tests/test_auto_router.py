@@ -412,6 +412,47 @@ def main():
           dw["chain_models"][0] == "auto"
           and "让位优先模型" not in (dw["routing"].get("affinity_miss") or ""), dw)
 
+    # 硬门槛沉底（额度耗尽/离线/下架）的候选不算让位目标：
+    # 复刻真实场景——M3 位次0 但 quota_exhausted，dsv 位次1 可用且被钉住，
+    # 不该每次都误写「让位优先模型」。
+    class FakeMH:
+        def __init__(self, states):
+            self.states = states
+        def state_for(self, model, cid):
+            return {"state": self.states.get((model, cid), "ok")}
+
+    order5 = {"enabled": False,
+              "preferred_models": ["m3@c", "dsv@d", "auto@d"]}
+    ranker5 = DynamicRanker(order5, get_config=lambda: {"dynamic_sort": order5})
+
+    def mk_sink_pool(states):
+        p = ChannelPool([
+            MemAdapter("c", 1, ["m3"]),
+            MemAdapter("d", 2, ["dsv", "auto"]),
+        ], model_pool=[
+            {"id": "m3", "providers": ["c"], "enabled": True},
+            {"id": "dsv", "providers": ["d"], "enabled": True},
+            {"id": "auto", "providers": ["d"], "enabled": True},
+        ], auto_router_config=AUTO_CFG, dynamic_ranker=ranker5,
+            model_health=FakeMH(states))
+        p.pin_key("auto-router|sink", ("dsv", "d"))
+        return p
+
+    ps = mk_sink_pool({("m3", "c"): "quota_exhausted"})
+    rs = ps.auto_router.build_chain("sink")
+    check("额度耗尽模型不算让位目标（不再误报）",
+          rs["chain_models"][0] == "dsv"
+          and "让位优先模型" not in (rs["routing"].get("affinity_miss") or ""), rs)
+    pr = mk_sink_pool({("m3", "c"): "ok"})
+    ru = pr.auto_router.build_chain("sink")
+    check("额度恢复后靠后钉住仍让位给 M3",
+          ru["chain_models"][0] == "m3"
+          and "让位优先模型" in (ru["routing"].get("affinity_miss") or ""), ru)
+    pn = mk_sink_pool({("m3", "c"): "ok", ("dsv", "d"): "quota_exhausted"})
+    rn = pn.auto_router.build_chain("sink")
+    check("钉住模型自身不可用记为不可用而非让位",
+          "原钉住模型不可用" in (rn["routing"].get("affinity_miss") or ""), rn)
+
     app_pf = FastAPI()
     app_pf.include_router(router)
     app_pf.state.pool = pp

@@ -19,7 +19,7 @@ import random
 import threading
 
 from common import MODEL_CID_SEP
-from dynamic_rank import (DYNAMIC_RANKER, build_entry, is_preferred,
+from dynamic_rank import (DYNAMIC_RANKER, SINK_STATES, build_entry, is_preferred,
                           preferred_pairs_first, preferred_rank)
 
 DEFAULT_ID = "auto-router"
@@ -315,16 +315,43 @@ class AutoRouter:
             # 位次相同（含都在名单且并列）保持粘滞，不来回弹。
             cfg = self._rank_config()
             if hit:
-                best_rank = None
-                for m, a in entries:
-                    r = preferred_rank(m, a.cid, cfg)
-                    if r is not None and (best_rank is None or r < best_rank):
-                        best_rank = r
-                pinned_rank = preferred_rank(pm, pcid, cfg)
-                if (best_rank is not None
-                        and (pinned_rank is None or pinned_rank > best_rank)):
-                    trace["affinity_miss"] = "%s@%s（让位优先模型）" % (pm, pcid)
+                mh = getattr(self.pool, "model_health", None)
+
+                def _available(model, adapter):
+                    # 让位目标必须真是当前可用候选：额度耗尽/下架/探测失败/离线
+                    # 这些硬门槛沉底的候选仍留在 entries 里（只是排末尾），
+                    # 若把它们算进「最靠前优先模型」，可用的次位模型会被误判让位。
+                    try:
+                        if not self.pool.is_usable(adapter):
+                            return False
+                    except Exception:  # noqa: BLE001 判据异常按可用处理，不挡选路
+                        pass
+                    if mh is not None:
+                        try:
+                            s = mh.state_for(model, getattr(adapter, "cid", ""))
+                            if s.get("state") in SINK_STATES:
+                                return False
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return True
+
+                if not _available(pm, hit[1]):
+                    # 钉住的本身不可用（额度耗尽等）：照常换，但别扣「让位」的帽子。
+                    trace["affinity_miss"] = "%s@%s（原钉住模型不可用）" % (pm, pcid)
                     hit = None
+                else:
+                    best_rank = None
+                    for m, a in entries:
+                        if not _available(m, a):
+                            continue
+                        r = preferred_rank(m, a.cid, cfg)
+                        if r is not None and (best_rank is None or r < best_rank):
+                            best_rank = r
+                    pinned_rank = preferred_rank(pm, pcid, cfg)
+                    if (best_rank is not None
+                            and (pinned_rank is None or pinned_rank > best_rank)):
+                        trace["affinity_miss"] = "%s@%s（让位优先模型）" % (pm, pcid)
+                        hit = None
             if hit:
                 entries = [hit] + [e for e in entries if e is not hit]
                 trace["pinned"] = hit[1].cid
