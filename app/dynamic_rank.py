@@ -121,12 +121,18 @@ def preferred_rank(model, cid="", cfg=None):
 
 
 def preferred_pairs_first(pairs, cfg=None):
-    """稳定地把优先 (模型, adapter) 对提到前面，供非动态路径共用。"""
+    """稳定地把优先 (模型, adapter) 对提到前面，供非动态路径共用。
+
+    名单内按位次排：第 1 优先压过第 2 优先，而不是只把「在名单里的」整组提前。
+    """
     items = list(pairs or [])
     hit = [p for p in items
            if is_preferred(p[0], getattr(p[1], "cid", ""), cfg)]
     if not hit:
         return items
+    hit.sort(key=lambda p: (
+        preferred_rank(p[0], getattr(p[1], "cid", ""), cfg),
+        int(getattr(p[1], "priority", 0) or 0)))
     keys = {id(p) for p in hit}
     return hit + [p for p in items if id(p) not in keys]
 
@@ -174,8 +180,13 @@ def explain_rank(ordered, info, limit=8):
                 else:
                     reason = "模态不匹配"
             elif layer == "prefer":
-                reason = "非优先模型（优先：%s）" % (
-                    "/".join(preferred[:3]) if preferred else "已配置名单")
+                # 都在名单里但位次不同：说清谁第几，别笼统写「非优先模型」。
+                # 不在名单的取值为 len(preferred)，据此区分两种情况。
+                if wv < len(preferred) and ev < len(preferred):
+                    reason = "优先位次靠后（第%d vs 第%d）" % (ev + 1, wv + 1)
+                else:
+                    reason = "非优先模型（优先：%s）" % (
+                        "/".join(preferred[:3]) if preferred else "已配置名单")
             elif layer == "quality":
                 reason = "健康度档落后（%s vs %s）" % (
                     _fmt_health(e.get("health")), _fmt_health(items[0].get("health")))
@@ -320,13 +331,18 @@ def rank_entries(entries, cfg=None, previous=None, rotation=0):
             best = float(lat)
 
     tiers = {}
+    prefer_n = len(_norm_preferred(cfg.get("preferred_models")))
     for e in items:
         key = entry_key(e)
         needed = set(e.get("needed") or ())
         matched = (not needed or needed <= set(e.get("caps") or ())) and (
             not (e.get("data_uri") and "image" in needed) or e.get("data_uri_ok", True))
         hard = 0 if (e.get("usable", True) and e.get("state") not in SINK_STATES) else 1
-        pref = 0 if is_preferred(e.get("model"), e.get("cid"), cfg) else 1
+        # 位次参与比较：名单第 1 压过第 2；不在名单的排在所有优先模型之后。
+        # 早先用布尔 is_preferred，两个都在名单时打平、退回比健康度，
+        # 导致「M3 排第一」形同虚设（2026-12-13）。
+        pr = preferred_rank(e.get("model"), e.get("cid"), cfg)
+        pref = pr if pr is not None else prefer_n
         prev = previous.get(key) or {}
         q = _quality_tier(e, cfg, prev.get("quality"))
         s = _speed_tier(e.get("latency"), best, float(cfg["lead_ratio"]))

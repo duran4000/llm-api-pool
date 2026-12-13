@@ -249,6 +249,29 @@ def test_preferred():
           "m-fast@a：非优先模型（优先：MiniMax-M3@minimax）"
           in "\n".join(info["losses"]), info["losses"])
 
+    # 两个都在名单里：第 1 优先必须压过第 2 优先，不能被健康度翻盘。
+    # 这正是 2026-12-13「M3 排第一却选中 dsv」的场景。
+    pc2 = normalize_config({"preferred_models": [
+        "MiniMax-M3@minimax", "dsv4.1-flash@mobilework"],
+        "health_high": 95, "health_low": 70, "lead_ratio": 0.2})
+    rows2 = [
+        ent("dsv4.1-flash", "mobilework", 0, health=100, latency=0.6),
+        ent("MiniMax-M3", "minimax", 1, health=91.4, latency=2.6),
+    ]
+    ordered2, info2 = rank_entries(rows2, pc2)
+    check("名单内第1优先压过第2（不被健康度翻盘）",
+          ids(ordered2) == ["MiniMax-M3", "dsv4.1-flash"], ids(ordered2))
+    check("落选原因写明优先位次而非笼统非优先",
+          "dsv4.1-flash@mobilework：优先位次靠后（第2 vs 第1）"
+          in "\n".join(info2["losses"]), info2["losses"])
+    # 反转名单顺序，第 1 优先跟着换人，证明靠的是位次不是模型名。
+    pc3 = normalize_config({"preferred_models": [
+        "dsv4.1-flash@mobilework", "MiniMax-M3@minimax"],
+        "health_high": 95, "health_low": 70})
+    check("反转名单则首选跟着换",
+          ids(rank_entries(rows2, pc3)[0]) == ["dsv4.1-flash", "MiniMax-M3"],
+          ids(rank_entries(rows2, pc3)[0]))
+
     sick = [dict(rows[1], state="probe_failed"), rows[0]]
     check("优先模型探测失败仍沉底",
           ids(rank_entries(sick, pc)[0]) == ["m-fast", "MiniMax-M3"], sick)
