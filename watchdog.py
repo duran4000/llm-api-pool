@@ -1,33 +1,25 @@
 """托盘看护：由任务计划程序每分钟用 pythonw.exe 调用，完全无控制台窗口。
 
-相比 watchdog.ps1（powershell.exe 每次启动会闪现终端框），pythonw.exe 是
-GUI 子系统程序，不会创建控制台。托盘在则退出，不在则脱离宿主拉起一个。
+托盘在则秒退，不在则脱离宿主拉起一个。判活用 Win32 FindWindow 查托盘窗口，
+O(1) 且零进程遍历：psutil 逐个开句柄读 cmdline 在本机要 30+ 秒（588 进程），
+是 CPU 占用的真正来源。托盘窗口类 LLMApiPoolTray 由 tray.py 注册。
 """
+import ctypes
 import os
 import subprocess
-import sys
-
-try:
-    import psutil
-except ImportError:
-    sys.exit(1)
+from ctypes import wintypes
 
 PYTHONW = r"C:\Python314\pythonw.exe"
 TRAY = r"E:\Opengpt\llm-api-pool\tray.py"
 WORKDIR = r"E:\Opengpt\llm-api-pool"
+WINDOW_CLASS = "LLMApiPoolTray"
 
 
 def tray_alive():
-    for p in psutil.process_iter(["name", "cmdline"]):
-        try:
-            if (p.info["name"] or "").lower() != "pythonw.exe":
-                continue
-            cmd = " ".join(p.info["cmdline"] or [])
-            if "tray.py" in cmd and "watchdog" not in cmd:
-                return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    return False
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    return bool(user32.FindWindowW(WINDOW_CLASS, None))
 
 
 def main():
