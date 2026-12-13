@@ -12,12 +12,14 @@ POST /admin/api/channels/{cid}/models/probe  探测该通道的模型列表（�
 POST /admin/api/health/check  手工触发供应商可达性检测（可选 body {"cid": "..."}）
 POST /admin/api/model-health/check  手工触发模型可用性检测（可选 body {"models":[...]}）
 POST /admin/api/model-pool/capabilities  首次加入模型时的一次性能力探测（带缓存）
+POST /admin/api/model-pool/context-probe  实测单个模型的上下文窗口（写回配置）
 POST /admin/api/guard/clear  手动解除 web 风控
 POST /admin/api/affinity/clear 清空会话亲和
 POST /admin/api/breaker/reset 复位所有熔断器
 POST /admin/api/stats/reset   一键重置所有统计（调用/健康度/探测/最近请求）
 """
 import json
+import time
 
 from fastapi import APIRouter, Request, HTTPException, Body
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -29,6 +31,7 @@ from admin_auth import (COOKIE_NAME, verify_credentials, verify_session,
 from config_editor import validate_config, merge_secrets, save_config, mask_config
 from model_probe import probe_channel
 from capability_probe import CAPABILITY_PROBE
+from context_probe import measure_context
 from quiet_gate import describe as describe_quiet, is_active as quiet_is_active
 from dynamic_rank import build_entry, entry_key
 from routes import aggregate_models
@@ -239,6 +242,8 @@ def admin_overview(request: Request):
             "capabilities": m.get("capabilities"),
             "image_data_uri": m.get("image_data_uri"),
             "multimodal": m.get("multimodal"),
+            "context_length": m.get("context_length"),
+            "context_probe": m.get("context_probe"),
             "model_health": (mh.by_model(m["id"]) if mh is not None else []),
         })
 
@@ -533,6 +538,89 @@ async def admin_pool_capabilities(request: Request):
                 result["persist_error"] = "模型未在资源池中登记"
         except Exception as e:  # noqa: BLE001
             result["persist_error"] = "写回配置失败：%s" % str(e)[:120]
+    return JSONResponse(result)
+
+
+@router.post("/admin/api/model-pool/context-probe")
+async def admin_pool_context_probe(request: Request):
+    """实测 (模型, 供应商) 的上下文窗口，并把结果写回资源池配置。
+
+    body: {"model": "m", "cid": "c", "force": true}
+    cid 留空时取该模型在池内的第一个供应商。force=false 且 1 小时内有记录时
+    直接回缓存。实测请求直接从适配器打上游，不进统计、不进请求历史、不触发熔断。
+    """
+    _require_admin(request)
+    try:
+        data = json.loads((await request.body()).decode("utf-8") or b"{}")
+    except Exception:
+        raise HTTPException(status_code=400, detail="非法的 JSON 请求体")
+    model = str(data.get("model") or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="缺少 model")
+    pool = request.app.state.pool
+    cid = str(data.get("cid") or "").strip()
+    if not cid:
+        cid = next((c for c in (pool.pool_providers_for(model) or [])
+                    if pool.by_id(c) is not None), "")
+    adapter = pool.by_id(cid) if cid else None
+    if adapter is None:
+        raise HTTPException(status_code=404, detail="未找到可用供应商 %r" % cid)
+    if not adapter.supports_model(model):
+        return JSONResponse({"ok": False, "model": model, "cid": cid, "context": None,
+                             "detail": "通道 %r 不支持模型 %r" % (cid, model)})
+
+    force = bool(data.get("force", True))
+    if not force:
+        for entry in request.app.state.config.get("model_pool") or []:
+            if str(entry.get("id") or "").strip() != model:
+                continue
+            probe = entry.get("context_probe") or {}
+            checked = probe.get("checked_at") or 0
+            if isinstance(checked, (int, float)) and time.time() - checked < 3600:
+                return JSONResponse({"ok": probe.get("context") is not None,
+                                     "model": model, "cid": cid,
+                                     "context": probe.get("context"),
+                                     "source": probe.get("source"),
+                                     "method": probe.get("method"),
+                                     "detail": probe.get("detail"),
+                                     "checked_at": checked, "cached": True})
+            break
+
+    result = measure_context(adapter, model)
+    result["cached"] = False
+    # 以磁盘配置为准，只改这一个 model_pool 条目，不覆盖页面其它未保存草稿。
+    try:
+        from app import load_config
+        path = request.app.state.config_path
+        disk_cfg = load_config(path) or request.app.state.config
+        hit = False
+        for entry in disk_cfg.get("model_pool") or []:
+            if str(entry.get("id") or "").strip() != model:
+                continue
+            entry["context_probe"] = {
+                "context": result.get("context"),
+                "source": "preflight" if result.get("ok") else "unmeasured",
+                "method": result.get("method") or "",
+                "detail": result.get("detail") or "",
+                "checked_at": result.get("checked_at"),
+                "cid": cid,
+            }
+            if result.get("ok"):
+                entry["context_length"] = result["context"]
+            hit = True
+            break
+        if not hit:
+            result["persist_error"] = "模型未在资源池中登记（先保存配置）"
+        else:
+            cfg, errors, _ = validate_config(disk_cfg, old_cfg=disk_cfg)
+            if errors:
+                result["persist_error"] = "；".join(errors[:3])
+            else:
+                save_config(merge_secrets(cfg, disk_cfg), path)
+                request.app.state.apply_config(cfg, app=request.app)
+                result["persisted"] = True
+    except Exception as e:  # noqa: BLE001
+        result["persist_error"] = "写回配置失败：%s" % str(e)[:120]
     return JSONResponse(result)
 
 

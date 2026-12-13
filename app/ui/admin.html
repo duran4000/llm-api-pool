@@ -772,12 +772,16 @@
         池内模型从上到下即对外展示顺序；模型身份 = 模型名 + 供应商，同一模型名由不同供应商提供时视为各自独立的模型（ID 形如 模型名@供应商）。
         池内模型才对外提供服务；未在池中登记的模型不可用。
         供应商右侧的「文本 / 图形 / 音频 / 视频」小标签是实测能力：首次加入资源池时探测一次，「重测能力」才重发；探测后立即写入配置，刷新不丢。「立即检测模型」不会发能力请求。
+        「测上下文」给上游发一个极小请求 + 超大 max_tokens，用上游 preflight 报错里的真实窗口值实测（MobileWork 已验证）；读不到就标「未测出」，不会拿手写值冒充。实测值写回配置，并优先用于 /v1/models 对外上报。
         auto-router 收到带图、音、视频的请求时会跳过缺少该能力的模型。web 通道有风控，只标文本。
         排序只改列表顺序，点「保存全部配置」后才生效；手动拖动 / ▲▼ 会切回手动顺序。
         「动态调整（运行时）」不改配置：顺序由最近 30 分钟健康度 / 耗时算出，同时用于真实选路；须在基础设置里开启动态排序。
       </p>
       <div class="btn-row" style="margin-bottom:12px">
         <button class="btn-ghost" onclick="checkModelHealth()">立即检测模型</button>
+        <button class="btn-ghost" id="ctx-probe-btn" onclick="probeAllContexts()"
+          title="逐个给上游发极小请求，用 preflight 报错实测上下文窗口；结果写入配置，刷新不丢">一键实测上下文</button>
+        <span id="ctx-probe-msg" style="color:var(--muted);font-size:12px"></span>
         <label style="display:inline-flex;align-items:center;gap:6px;margin:0;font-weight:400;font-size:13px">
           排序：
           <select id="pool-sort" onchange="sortPoolBy(this.value)" style="width:auto;padding:4px 8px">
@@ -1396,7 +1400,7 @@ async function loadOverview() {
       }
       return `<tr>
         <td class="mono">${i + 1}</td>
-        <td class="mono">${esc(m.id)}${m.virtual ? '<span class="builtin-tag">不绑定供应商</span>' : ""}</td>
+        <td class="mono">${esc(m.id)}${contextTag(m)}${m.virtual ? '<span class="builtin-tag">不绑定供应商</span>' : ""}</td>
         <td>${providers || (m.virtual ? '<span style="color:var(--muted);font-size:12px">自动从资源池选择</span>' : '<span style="color:var(--muted);font-size:12px">未指定供应商</span>')}${m.virtual ? "" : `<span class="overview-caps">${capabilityBadges(m)}</span>`}</td>
         <td>${m.virtual ? '<span style="color:var(--muted);font-size:12px">虚拟模型</span>'
           : `${modelHealthBadge(m.id)} ${modelHealthRate(m)} ${latencyTag(m)}`}</td>
@@ -2022,6 +2026,7 @@ function renderResourcePool() {
           onchange="togglePoolModel(${i}, this.checked)">
       </label>
       <span class="pool-id mono">${esc(m.id)}</span>
+      ${contextTag(m)}
       ${modelHealthBadge(m.id)}
       ${modelHealthRate(m)}
       ${latencyTag(m)}
@@ -2034,6 +2039,7 @@ function renderResourcePool() {
         <button class="btn-ghost btn-sm" onclick="movePool(${i}, -1)" ${pos === 0 ? "disabled" : ""}>▲</button>
         <button class="btn-ghost btn-sm" onclick="movePool(${i}, 1)" ${pos === view.length - 1 ? "disabled" : ""}>▼</button>
         <button class="btn-ghost btn-sm" title="重新实测该模型能力（会发极小请求）" onclick="recheckPoolCapabilities(${i})">重测能力</button>
+        <button class="btn-ghost btn-sm" title="用上游报错实测上下文窗口（极小请求，结果写入配置）" onclick="recheckContext(${i})">测上下文</button>
         <button class="btn-danger btn-sm" onclick="removePoolModel(${i})">移除</button>
       </span>
     </div>`;
@@ -2239,6 +2245,106 @@ function recheckPoolCapabilities(i) {
   const item = modelPoolDraft && modelPoolDraft[i];
   if (!item) return;
   detectPoolCapabilities(item, true, true).then(() => renderResourcePool());
+}
+
+// ---------------- 上下文窗口实测 ----------------
+
+function fmtContext(n) {
+  if (!n || !isFinite(n)) return "-";
+  if (n >= 1048576) return (n / 1048576).toFixed(n % 1048576 ? 1 : 0) + "M";
+  return Math.round(n / 1024) + "K";
+}
+
+function contextTag(m) {
+  const p = m.context_probe || {};
+  if (!p.checked_at && !p.context) return "";
+  const ctx = m.context_length || p.context;
+  const when = p.checked_at
+    ? new Date(p.checked_at * 1000).toLocaleString("zh-CN", {hour12: false}) : "";
+  const tip = ctx
+    ? `上游实测窗口 ${ctx.toLocaleString()} tokens（${esc(p.method || p.source || "preflight")}）· ${when}`
+    : `未测出：${esc(p.detail || "上游未披露窗口")} · ${when}`;
+  return ctx
+    ? `<span class="badge info" style="margin-left:6px" title="${tip}">实测 ${fmtContext(ctx)}</span>`
+    : `<span class="badge warn" style="margin-left:6px" title="${tip}">未测出</span>`;
+}
+
+let ctxProbing = false;
+
+async function measureContextOne(model, cid, idx) {
+  const r = await api("/admin/api/model-pool/context-probe", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({model, cid, force: true}),
+  });
+  const item = modelPoolDraft && modelPoolDraft[idx];
+  if (item) {
+    item.context_probe = {
+      context: r.context || null,
+      source: r.source || (r.ok ? "preflight" : "unmeasured"),
+      method: r.method || "",
+      detail: r.detail || "",
+      checked_at: r.checked_at || Date.now() / 1000,
+      cid: r.cid || cid,
+    };
+    if (r.ok) item.context_length = r.context;
+  }
+  return r;
+}
+
+async function recheckContext(i) {
+  const item = modelPoolDraft && modelPoolDraft[i];
+  if (!item) return;
+  const cid = (item.providers || [])[0];
+  if (!cid) { toast("该模型未指定供应商，无法实测", true); return; }
+  const btn = document.querySelector(`.pool-item[data-index="${i}"] button[onclick*="recheckContext"]`);
+  if (btn) btn.disabled = true;
+  $("ctx-probe-msg").textContent = `实测 ${item.id}@${cid} ...`;
+  try {
+    const r = await measureContextOne(item.id, cid, i);
+    toast(r.ok ? `${item.id} 实测窗口 ${r.context.toLocaleString()} tokens（${fmtContext(r.context)}）`
+      : `${item.id} 未测出：${r.detail || "上游未披露窗口"}`, !r.ok);
+    if (r.persist_error) toast("保存失败：" + r.persist_error, true);
+  } catch (e) {
+    toast("上下文实测失败：" + e.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+    $("ctx-probe-msg").textContent = "";
+    renderResourcePool();
+  }
+}
+
+async function probeAllContexts() {
+  if (ctxProbing) {
+    ctxProbing = false;
+    $("ctx-probe-msg").textContent = "正在停止，当前模型测完后结束...";
+    return;
+  }
+  const items = (modelPoolDraft || []).map((m, idx) => ({m, idx}))
+    .filter(({m}) => (m.providers || []).length && m.enabled !== false);
+  if (!items.length) { toast("资源池里没有可测的模型", true); return; }
+  ctxProbing = true;
+  const btn = $("ctx-probe-btn");
+  btn.textContent = "停止实测";
+  let ok = 0, failed = 0;
+  for (let k = 0; k < items.length; k++) {
+    if (!ctxProbing) break;
+    const {m, idx} = items[k];
+    const cid = (m.providers || [])[0];
+    $("ctx-probe-msg").textContent = `实测中 ${k + 1}/${items.length}：${m.id}@${cid}`;
+    renderResourcePool();
+    try {
+      const r = await measureContextOne(m.id, cid, idx);
+      if (r.ok) ok++; else failed++;
+    } catch (e) {
+      failed++;
+    }
+  }
+  ctxProbing = false;
+  btn.textContent = "一键实测上下文";
+  $("ctx-probe-msg").textContent = "";
+  renderResourcePool();
+  toast(`上下文实测结束：成功 ${ok}，未测出 ${failed}${ok ? "；结果已写入配置" : ""}`, failed > 0);
 }
 
 function buildConfigPayload() {

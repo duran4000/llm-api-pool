@@ -205,6 +205,10 @@ def aggregate_models(pool) -> list:
                 item["id"] = "%s%s%s" % (mid, MODEL_CID_SEP, cid)
                 item["owned_by"] = cid
                 item["channel"] = cid
+                # 实测窗口优先于适配器内置表：前者来自上游报错，后者多为手写。
+                if entry.get("context_length"):
+                    item["context_length"] = entry["context_length"]
+                    item["context_source"] = "measured"
                 merged.append(item)
         virtual = _virtual_model_entry(pool)
         return ([virtual] if virtual else []) + merged
@@ -232,7 +236,7 @@ def _virtual_model_entry(pool):
     router = getattr(pool, "auto_router", None)
     if not router or not router.enabled or not router._candidate_specs():
         return None
-    return {
+    out = {
         "id": router.id,
         "object": "model",
         "created": 0,
@@ -241,6 +245,13 @@ def _virtual_model_entry(pool):
         "virtual": True,
         "description": "虚拟自动模型：按后台策略从资源池挑选/轮换真实模型",
     }
+    # 虚拟模型可能落到池中任一模型；对外报实测窗口的最小值时才不会误导客户端。
+    measured = [int(x["context_length"]) for x in (getattr(pool, "model_pool", {}) or {}).values()
+                if isinstance(x, dict) and str(x.get("context_length") or "").isdigit()]
+    if measured:
+        out["context_length"] = min(measured)
+        out["context_source"] = "measured-min"
+    return out
 
 
 @router.get("/v1/models")

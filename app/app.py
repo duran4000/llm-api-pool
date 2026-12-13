@@ -133,7 +133,11 @@ def apply_config(cfg: dict, app=None):
                                % (HOST, PORT, new_host, new_port))
 
     global POOL
+    old_pool = POOL
     POOL = build_channel_pool(cfg)
+    # 整池重建会丢失 adapter 的当次调用统计/熔断/会话亲和；迁回来，
+    # 保证只有进程冷启动才清零这些计数（历史 token 与最近请求是独立落盘对象）。
+    POOL.carry_over(old_pool)
     apply_reasoning_repair(cfg)
     if HEALTH_MONITOR is not None:
         HEALTH_MONITOR.update_config(cfg.get("health_check"))

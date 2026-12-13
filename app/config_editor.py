@@ -249,6 +249,37 @@ def _validate_model_pool(raw_mp, channel_ids, errors, warnings):
         if "image_data_uri" in item:
             entry["image_data_uri"] = _coerce_bool(
                 item.get("image_data_uri"), True)
+        # 上下文实测结果：数值来自上游报错解析，不是手写估算；随配置落盘，
+        # 避免「测完刷新就没了」。坏数据只警告，不把配置写坏。
+        if "context_length" in item:
+            try:
+                ctx = int(item.get("context_length"))
+                if 1024 <= ctx <= 50_000_000:
+                    entry["context_length"] = ctx
+                else:
+                    warnings.append("资源池模型 %r 的 context_length 超出合理范围，已忽略" % mid)
+            except (TypeError, ValueError):
+                warnings.append("资源池模型 %r 的 context_length 不是整数，已忽略" % mid)
+        probe = item.get("context_probe")
+        if isinstance(probe, dict):
+            clean = {}
+            raw_ctx = probe.get("context")
+            if raw_ctx not in (None, ""):
+                try:
+                    c = int(raw_ctx)
+                    if 1024 <= c <= 50_000_000:
+                        clean["context"] = c
+                except (TypeError, ValueError):
+                    pass
+            clean["source"] = str(probe.get("source") or "")[:60]
+            clean["method"] = str(probe.get("method") or "")[:60]
+            clean["detail"] = str(probe.get("detail") or "")[:300]
+            try:
+                clean["checked_at"] = float(probe.get("checked_at") or 0)
+            except (TypeError, ValueError):
+                clean["checked_at"] = 0.0
+            clean["cid"] = str(probe.get("cid") or "")[:80]
+            entry["context_probe"] = clean
         out.append(entry)
     return out
 

@@ -86,9 +86,16 @@ usage 帧（trae-cn 就是这种情况）。路由层遇到流式请求且客户
 不给时，用请求 messages/tools 与回复 delta 做本地估算，最近请求里带
 `tokens_estimated=true`，管理页 token 数字前显示 `≈` 区分实测与估算。
 
-**「本次」与「历史累计」两套口径（2026-12-04）**：adapter 的 `_stats` 纯内存，
-进程重启或管理页保存配置触发热重载（`apply_config` 无条件重建 pool）都会清零，
-所以总览卡片原先的 token 数只是「本进程」口径。新增 `app/token_ledger.py`
+**「本次」与「历史累计」两套口径（2026-12-04 立，2026-12-13 修口径）**：
+adapter 的 `_stats` 纯内存，只看「本进程运行时」。早期 `apply_config` 无条件重建
+pool 会把当次计数一起清零，导致每保存一次配置总览数字就归零重算——不符合
+「仅冷启动清零」的预期。现由 `ChannelPool.carry_over()` 在重建后按 cid 迁回
+adapter 统计、熔断状态、会话亲和（只迁仍存在且启用的通道，被删通道状态丢弃；
+阈值/冷却取新配置）。因此：
+- **热重载不清零**当次计数（调用数/成功率/延迟/token/最近错误）、熔断、亲和；
+- **进程冷启动才清零**这些运行时状态。
+回归 `tests/test_hot_reload_carry.py`（17 PASS）。
+新增 `app/token_ledger.py`
 落盘账本 `logs/token_ledger.json`，只累计 token（不碰成功率/延迟等其他统计）：
 - 账本挂在 `app.state.token_ledger`，**不在** `build_channel_pool` 里重建，
   所以热重载不清零；进程重启从文件续上。
@@ -519,6 +526,27 @@ MobileWork 引擎插件给本地模型代理写 `x-msg-id`（用户轮锚，`msg
   `is_model_usable`——否则池内登记但适配器未上报的合成条目会绕过模型级过滤。
   `reset_calls()` 要按旧 `_states` 的 key 重判，否则统计清了状态还停在旧结论。
 
+### 3.12 上下文窗口实测（context_probe.py，2026-12-12 新增）
+
+- **方法**：极小 prompt + 超大 `max_tokens`，让上游 preflight / 参数校验自己把
+  `context N` 写进报错，再从报错文本解析。解析不到就是「未测出」，不拿
+  `model_probe` 的手写表或输出上限冒充。实测请求直连适配器上游，不进统计、
+  不进请求历史、不触发熔断。
+- **两条通路**：mobilework 直连本地代理（**必须绕过适配器 `_clamp_output_tokens`**，
+  否则 max_tokens 被压到 ctx/6，preflight 不触发）；official 走适配器自己的
+  session，`stream=True` 读首块立即 `close()`，即便上游接受也只烧 1 个 prompt token。
+  web 通道没有 API，直接跳过。
+- **已验证**：`dsv4.1-flash` → 上游回 `context 389120`（与旧手写值一致，但这次是实测）。
+  MiniMax / DeepSeek 官方端点只回 `max tokens > 524288` / `max_tokens [1, 393216]`，
+  `/v1/models` 也没有窗口字段——它们无法在不灌入巨额 prompt 的前提下实测，
+  页面标「未测出」。想测这类端点只能靠灌长 prompt 撞上下文上限，那会真实消耗输入
+  token，故默认不做。
+- **坑**：上游 JSON 把 `>` 转义成 `\u003e`，其中的 `003` 会让纯文本上限正则截断；
+  必须先解出 `error.message` 再解析上限。
+- **落盘**：结果写入 `model_pool[i].context_probe`（含 source/method/detail/checked_at/cid），
+  成功时同时写 `context_length`；`validate_config` 保留这两个字段，
+  `aggregate_models` 让实测值优先于适配器内置表，虚拟模型报池中实测最小值。
+
 ### 3.13 安静时段与统计重置（2026-12-03 新增）
 
 - **判据**：`config.quiet_hours = {enabled, ranges}`，`ranges` 形如 `["23:00-07:00"]`，
@@ -684,6 +712,7 @@ MobileWork 引擎插件给本地模型代理写 `x-msg-id`（用户轮锚，`msg
 | POST | `/admin/api/health/check` | 手工触发供应商可达性检测 |
 | POST | `/admin/api/model-health/check` | 手工触发模型可用性检测 |
 | POST | `/admin/api/model-pool/capabilities` | 一次性能力探测（body `{"model","cid","force","persist"}`） |
+| POST | `/admin/api/model-pool/context-probe` | 实测上下文窗口并写回配置（body `{"model","cid","force"}`） |
 
 **安全**：`public_prefix_guard` 中间件保证非本机访问只放行 `public_prefixes`
 （`/v1/`、`/healthz`），`/admin*` 管理端点 `_require_local` 二次校验。公网部署

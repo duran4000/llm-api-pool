@@ -372,9 +372,58 @@ class ChannelPool:
 
     # ---------------------------------------------------------------- 状态
 
-    def snapshot(self):
-        by_id = {a.cid: a for a in self.adapters}
+    def carry_over(self, old):
+        """热重载整池重建后，把旧池的运行时状态迁到本池，只有冷启动才真正清零。
 
+        迁移对象：adapter 的当次调用统计（调用数/成功率/延迟/token/最近错误）、
+        熔断器状态、会话亲和。这些一清零，管理页总览的"当次计数"就归零重算，
+        与「仅冷启动清零」的预期不符。历史累计 token（TOKEN_LEDGER）与最近请求
+        （RECENT_BUFFER）是独立落盘对象，不在此列，本就不受影响。
+
+        按 cid 匹配：仅迁移本池仍存在且启用的通道；被删除或停用的通道状态自然
+        丢弃，新增通道从零开始。熔断阈值/冷却随新配置，只搬运行时计数字段。
+        """
+        if old is None:
+            return
+        old_adapters = {a.cid: a for a in getattr(old, "adapters", [])}
+        live_cids = {a.cid for a in self.adapters if a.enabled}
+        migrated = []
+        for a in self.adapters:
+            prev = old_adapters.get(a.cid)
+            if prev is None or not a.enabled:
+                continue
+            with prev._lock:
+                old_stats = dict(prev._stats)
+            with a._lock:
+                a._stats.update(old_stats)
+            old_breaker = getattr(old, "_breakers", {}).get(a.cid)
+            new_breaker = self._breakers.get(a.cid)
+            if old_breaker is not None and new_breaker is not None:
+                with old_breaker.lock:
+                    bs = (old_breaker.state, old_breaker.fails,
+                          old_breaker.open_until, old_breaker.probes)
+                with new_breaker.lock:
+                    (new_breaker.state, new_breaker.fails,
+                     new_breaker.open_until, new_breaker.probes) = bs
+            migrated.append(a.cid)
+        old_aff = getattr(old, "_affinity", None)
+        if old_aff is not None and self._affinity is not None:
+            with old_aff.lock:
+                pins = dict(old_aff._map)
+            # _map 的值是 (channel_id, ts)，channel_id 又可能是 cid 或
+            # (model, cid)（auto-router）。只迁指向仍在通道的钉住记录，
+            # 别把已删/停用的带进新池，否则会钉住一个不存在的通道。
+            kept = {}
+            for key, val in pins.items():
+                channel = val[0] if isinstance(val, (tuple, list)) and len(val) == 2 else val
+                cid = channel[1] if isinstance(channel, (tuple, list)) and len(channel) == 2 else channel
+                if cid in live_cids:
+                    kept[key] = val
+            with self._affinity.lock:
+                self._affinity._map.update(kept)
+        return migrated
+
+    def snapshot(self):
         def _health(a):
             # 管理页每 3 秒轮询一次：网络型供应商用监测器的缓存结果，
             # 避免每次概览都做一轮 TCP 连接；web 的 health() 是纯本地判断，实时取。
