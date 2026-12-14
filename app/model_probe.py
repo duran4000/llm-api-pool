@@ -6,6 +6,7 @@
 - official：GET {base_url}/models（OpenAI 标准），失败给出明确原因
 - mobilework：读端口文件 -> 试探本地代理 /v1/models -> 失败回退配置里的 model_table
 - web：DeepSeek 网页无模型发现接口，返回内置清单并注明来源
+- zhanlu：经 zl CLI 内部鉴权，无裸 /models 接口，返回内置清单并注明来源
 
 返回统一结构：
     {"ok": bool, "cid": str, "kind": str, "models": [...], "note": str, "error": str}
@@ -147,10 +148,39 @@ def probe_web(ch):
     return out, "来源：内置清单（DeepSeek 网页端无模型发现接口）", ""
 
 
+def probe_zhanlu(ch):
+    """Zhanlu 经 zl CLI 内部鉴权，无裸 /models 端点；返回内置清单。
+
+    模型表与 ZhanluAdapter.DEFAULT_MODELS 保持一致（通道可用 model_table 覆盖）。
+    不联网、不消耗 token，清单核对不该把「未知通道类型」计成一次失败探测，
+    否则会把模型可用率的分母灌水拉低（health_ok/health_total）。
+    """
+    try:
+        from adapters.zhanlu import DEFAULT_MODELS
+    except Exception:
+        DEFAULT_MODELS = {
+            "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",
+            "deepseek-latest-flash": "moma/deepseek-latest-flash",
+            "glm-5.3": "moma/glm-5.3",
+            "glm-5.3-flash": "moma/glm-5.3-flash",
+            "qwen3.6-35b-a3b": "moma/qwen3.6-35b-a3b",
+        }
+    table = dict(DEFAULT_MODELS)
+    table.update(ch.get("model_table") or {})
+    prefix = ch.get("name_prefix") or "zhanlu-"
+    out = [
+        _entry(prefix + short, owned_by="zhanlu", source="builtin",
+               context_length=196608, desc="Zhanlu 本地 CLI（" + mid + "）")
+        for short, mid in table.items()
+    ]
+    return out, "来源：Zhanlu 内置清单（zl CLI 无 /models 接口）", ""
+
+
 _PROBES = {
     "official": probe_official,
     "mobilework": probe_mobilework,
     "web": probe_web,
+    "zhanlu": probe_zhanlu,
 }
 
 

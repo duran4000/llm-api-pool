@@ -75,12 +75,17 @@ class Adapter(abc.ABC):
             self._stats["completion_tokens"] += int(completion_tokens or 0)
 
     def reset_stats(self):
-        """清真实调用统计（成功率/延迟/token），不动熔断、亲和与启停。"""
+        """只清性能统计（成功率/延迟/错误），保留 token 累计。
+
+        硬规矩：token 统计永不随「重置统计」清零——历史/本次 token 都要保留，
+        只重置性能类指标。熔断、亲和、启停也不动。
+        """
         with self._lock:
-            self._stats = {
-                "ok": 0, "fail": 0, "last_error": "", "last_ts": 0.0,
-                "total_latency": 0.0, "prompt_tokens": 0, "completion_tokens": 0,
-            }
+            self._stats["ok"] = 0
+            self._stats["fail"] = 0
+            self._stats["last_error"] = ""
+            self._stats["last_ts"] = 0.0
+            self._stats["total_latency"] = 0.0
 
     def stats(self) -> dict:
         with self._lock:

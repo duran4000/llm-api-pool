@@ -16,7 +16,7 @@ POST /admin/api/model-pool/context-probe  实测单个模型的上下文窗口�
 POST /admin/api/guard/clear  手动解除 web 风控
 POST /admin/api/affinity/clear 清空会话亲和
 POST /admin/api/breaker/reset 复位所有熔断器
-POST /admin/api/stats/reset   一键重置所有统计（调用/健康度/探测/最近请求）
+POST /admin/api/stats/reset   重置性能统计（调用/健康度/探测/最近请求）；token 永不重置
 """
 import json
 import time
@@ -656,9 +656,10 @@ def admin_breaker_reset(request: Request):
 
 @router.post("/admin/api/stats/reset")
 def admin_stats_reset(request: Request):
-    """一键重置所有统计：真实调用、模型健康度、供应商探测、最近请求记录、token 历史累计。
+    """重置性能统计：真实调用、模型健康度、供应商探测、最近请求记录。
 
-    不动熔断、风控冷却、会话亲和、能力标签与模型启停——它们各有独立入口，
+    硬规矩：token 统计永不重置——本次与历史 token 全部保留。
+    也不动熔断、风控冷却、会话亲和、能力标签与模型启停——它们各有独立入口，
     混在一起清会让「谁把通道放行了」变得不可追溯。
     """
     _require_admin(request)
@@ -678,9 +679,7 @@ def admin_stats_reset(request: Request):
     recent = getattr(request.app.state, "recent_buffer", None)
     if recent is not None and hasattr(recent, "clear"):
         recent.clear()
-    ledger = getattr(request.app.state, "token_ledger", None)
-    if ledger is not None:
-        ledger.reset()
+    # token 统计（本次 + 历史账本）永不重置：性能重置不得触碰 token 数据。
     return JSONResponse({
         "ok": True,
         "cleared": {
@@ -688,6 +687,6 @@ def admin_stats_reset(request: Request):
             "model_health": mh is not None,
             "health_monitor": hm is not None,
             "recent_requests": recent is not None,
-            "token_history": ledger is not None,
         },
+        "preserved": ["token_current", "token_history"],
     })

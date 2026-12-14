@@ -204,7 +204,7 @@
         <button class="btn-ghost" onclick="postAct('/admin/api/guard/clear','已解除所有 web 供应商风控标记')">解除 web 风控</button>
         <button class="btn-ghost" onclick="postAct('/admin/api/breaker/reset','已复位所有熔断器')">复位熔断器</button>
         <button class="btn-ghost" onclick="postAct('/admin/api/affinity/clear','已清空会话亲和')">清空会话亲和</button>
-        <button class="btn-ghost" onclick="resetAllStats()">重置统计</button>
+        <button class="btn-ghost" onclick="resetAllStats()" title="只重置性能统计；token 统计永不重置">重置性能统计</button>
         <button class="btn-ghost" onclick="runHealthCheck()">立即检测供应商</button>
       </div>
       <span style="color:var(--muted);font-size:12px" id="lastUpdated"></span>
@@ -1288,7 +1288,7 @@ function renderTokenByModel(rows, grandTotal) {
     })
     .sort((a, b) => b.total - a.total);
   if (!list.length) {
-    return '<tr><td colspan="7" class="empty">暂无按模型明细（重置统计后会清空）</td></tr>';
+    return '<tr><td colspan="7" class="empty">暂无按模型明细（token 统计不随重置性能统计清空）</td></tr>';
   }
   const total = Number(grandTotal) || 0;
   return list.map(x => {
@@ -1500,13 +1500,14 @@ async function postAct(url, okMsg) {
 }
 
 async function resetAllStats() {
-  if (!await askConfirm("确定重置所有统计？\n\n包括：真实调用成功率/延迟/token、模型健康度、"
-    + "供应商探测统计、最近请求记录、token 历史累计。\n熔断、风控冷却、会话亲和、能力标签不受影响。",
-    {title: "重置所有统计", okText: "确定重置", danger: true})) return;
+  if (!await askConfirm("确定重置性能统计？\n\n包括：真实调用成功率/延迟、模型健康度、"
+    + "供应商探测统计、最近请求记录。\n\ntoken 统计（本次/历史累计）永不重置，将完整保留。\n"
+    + "熔断、风控冷却、会话亲和、能力标签不受影响。",
+    {title: "重置性能统计", okText: "确定重置", danger: true})) return;
   try {
     const r = await api("/admin/api/stats/reset", {method: "POST"});
     if (!r.ok) throw new Error(r.error || "重置失败");
-    toast("已重置所有统计，检测数据将从零重新累计");
+    toast("已重置性能统计；token 统计保持不变");
     await loadOverview();
   } catch (e) {
     toast("重置统计失败: " + e.message, true);
