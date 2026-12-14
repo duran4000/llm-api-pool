@@ -885,7 +885,38 @@ class TrayApp:
         return 0
 
 
+_SINGLE_MUTEX = None  # 进程生命周期内持有，防 GC 释放
+
+
+def acquire_single_instance():
+    """命名互斥：同一会话只允许一个托盘进程。
+
+    HKCU Run、计划任务、手动双击都可能拉起 tray.py；没有这把锁就会双开：
+    两个托盘各跑一套 _refresh_loop，抢着自愈服务（一个刚 start 另一个就 terminate），
+    还各写同一份 tray.log 互相踩踏（2026-12-14 实机双图标即此因）。
+    拿不到句柄时放行，宁可极小概率双开也不能让托盘起不来。
+    """
+    global _SINGLE_MUTEX
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        h = k32.CreateMutexW(None, True, "Local\\LLMApiPoolTray_Singleton")
+        if not h:
+            return True
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(h)
+            return False
+        _SINGLE_MUTEX = h
+        return True
+    except Exception:  # noqa: BLE001 锁本身不该挡住托盘
+        return True
+
+
 def main():
+    if not acquire_single_instance():
+        log("已有托盘实例，本次启动退出")
+        return 0
     return TrayApp().run()
 
 
