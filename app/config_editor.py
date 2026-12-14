@@ -16,12 +16,12 @@ import shutil
 import tempfile
 from pathlib import Path
 
-CHANNEL_KINDS = ("web", "official", "mobilework")
+CHANNEL_KINDS = ("web", "official", "mobilework", "zhanlu")
 # 内置通道：允许改名（id / name），但不允许删除或更换类型。
 # 按 kind 判定而非固定 id，改名后保护依然生效。
 PROTECTED_KINDS = ("web", "mobilework")
 KIND_LABEL = {"web": "DeepSeek 网页桥接", "official": "官方 API",
-              "mobilework": "MobileWork 本地代理"}
+              "mobilework": "MobileWork 本地代理", "zhanlu": "Zhanlu 本地 CLI"}
 # 资源池模型能力。text 是所有 chat 模型的基础能力，其余靠实测或显式配置。
 MODEL_CAPABILITIES = ("text", "image", "audio", "video")
 
@@ -38,7 +38,7 @@ from quiet_gate import normalize_config as normalize_quiet  # noqa: E402
 _MASK_CHAR = "…"
 
 # 每类通道的默认超时（秒）
-_DEFAULT_TIMEOUT = {"web": 180.0, "official": 120.0, "mobilework": 600.0}
+_DEFAULT_TIMEOUT = {"web": 180.0, "official": 120.0, "mobilework": 600.0, "zhanlu": 600.0}
 
 
 def _coerce_int(value, default, name, errors, minimum=None):
@@ -183,6 +183,11 @@ def _validate_channel(ch, errors, warnings, old_cfg=None):
     elif kind == "mobilework":
         if not ch.get("port_file"):
             item["port_file"] = "~/.mobilework/model-proxy-port"
+    elif kind == "zhanlu":
+        if not ch.get("zl_path"):
+            item["zl_path"] = ""
+        if not ch.get("name_prefix"):
+            item["name_prefix"] = "zhanlu-"
     return item
 
 

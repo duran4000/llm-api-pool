@@ -132,6 +132,22 @@
           "context": 389120
         }
       }
+    },
+    {
+      "id": "zhanlu",
+      "kind": "zhanlu",
+      "name": "Zhanlu 本地 CLI",
+      "priority": 8,
+      "zl_path": "X:/opengpt/Zhanlu/resources/app/zhanlu-agent/bin/zl.exe",
+      "name_prefix": "zhanlu-",
+      "agent": "build",
+      "variant": "none",
+      "timeout": 600,
+      "enabled": false,
+      "models": {
+        "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",
+        "glm-5.3-flash": "moma/glm-5.3-flash"
+      }
     }
   ],
   "listen_networks": [

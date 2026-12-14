@@ -250,4 +250,8 @@ def measure_context(adapter, model, timeout=TIMEOUT):
         return _probe_mobilework(adapter, model, timeout)
     if kind == "official":
         return _probe_official(adapter, model, timeout)
+    if kind == "zhanlu":
+        # Zhanlu 的鉴权与上游网关都在 zl CLI 内部，没有可供 preflight 探测的裸端点；
+        # 不伪造实测值，如实返回未测出。
+        return _result(model, cid, detail="Zhanlu 通道经 zl CLI 转发，无裸端点可实测上下文")
     return _result(model, cid, detail="通道类型 %r 暂不支持上下文实测" % kind)

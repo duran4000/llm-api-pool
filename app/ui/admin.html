@@ -653,6 +653,7 @@
             <option value="web">web（DeepSeek 网页桥接）</option>
             <option value="official">official（官方 API）</option>
             <option value="mobilework">mobilework（本地代理）</option>
+            <option value="zhanlu">zhanlu（Zhanlu 本地 CLI）</option>
           </select>
         </div>
         <div class="field">
@@ -754,6 +755,30 @@
           </div>
         </div>
         <div class="hint">模型表沿用已保存配置；若为新供应商将使用默认模型（auto / coding / dsv4.1-flash）。</div>
+      </div>
+
+      <!-- zhanlu 专属 -->
+      <div id="kind-zhanlu" style="display:none">
+        <div class="section-title">Zhanlu 本地 CLI</div>
+        <div class="fields-2">
+          <div class="field">
+            <label>zl.exe 路径</label>
+            <input type="text" id="in-zl-path" placeholder="X:/opengpt/Zhanlu/.../bin/zl.exe">
+          </div>
+          <div class="field">
+            <label>模型名前缀</label>
+            <input type="text" id="in-zl-prefix" placeholder="zhanlu-">
+          </div>
+          <div class="field">
+            <label>agent</label>
+            <input type="text" id="in-zl-agent" placeholder="build">
+          </div>
+          <div class="field">
+            <label>variant</label>
+            <input type="text" id="in-zl-variant" placeholder="none">
+          </div>
+        </div>
+        <div class="hint">通过 zl serve 转发，复用 Zhanlu 已登录态。默认 5 个模型（deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 / glm-5.3-flash / qwen3.6-35b-a3b），以 zhanlu- 前缀暴露。zl.exe 留空则自动探测常见安装路径。</div>
       </div>
 
       <div class="btn-row">
@@ -1135,7 +1160,7 @@ function fmtDuration(sec) {
   return Math.floor(sec/86400) + " 天 " + Math.floor((sec%86400)/3600) + " 小时";
 }
 
-const KIND_LABEL = {web:"web 网页桥接", official:"official 官方", mobilework:"mobilework 本地"};
+const KIND_LABEL = {web:"web 网页桥接", official:"official 官方", mobilework:"mobilework 本地", zhanlu:"zhanlu 本地 CLI"};
 
 // ==================== 模型级可用性 ====================
 
@@ -1763,6 +1788,11 @@ function editChannel(cid) {
   } else if (c.kind === "mobilework") {
     $("in-port-file").value = c.port_file || "~/.mobilework/model-proxy-port";
     $("in-upstream-key").value = c.upstream_api_key || "proxy";
+  } else if (c.kind === "zhanlu") {
+    $("in-zl-path").value = c.zl_path || "";
+    $("in-zl-prefix").value = c.name_prefix || "zhanlu-";
+    $("in-zl-agent").value = c.agent || "build";
+    $("in-zl-variant").value = c.variant || "none";
   }
   $("ch-edit-msg").textContent = "";
   $("ch-editor").scrollIntoView({behavior: "smooth"});
@@ -1798,14 +1828,20 @@ function cancelEdit() {
 
 function kindChanged() {
   const k = $("in-kind").value;
-  ["web", "official", "mobilework"].forEach(t => {
+  ["web", "official", "mobilework", "zhanlu"].forEach(t => {
     $("kind-" + t).style.display = (t === k) ? "" : "none";
   });
   if (k === "web" && $("in-timeout").value === "") $("in-timeout").value = 180;
   if (k === "official" && $("in-timeout").value === "") $("in-timeout").value = 120;
   if (k === "mobilework" && $("in-timeout").value === "") $("in-timeout").value = 600;
+  if (k === "zhanlu" && $("in-timeout").value === "") $("in-timeout").value = 600;
   if (k === "official" && $("in-base-url").value === "") $("in-base-url").value = "https://api.deepseek.com/v1";
   if (k === "mobilework" && $("in-port-file").value === "") $("in-port-file").value = "~/.mobilework/model-proxy-port";
+  if (k === "zhanlu") {
+    if ($("in-zl-prefix").value === "") $("in-zl-prefix").value = "zhanlu-";
+    if ($("in-zl-agent").value === "") $("in-zl-agent").value = "build";
+    if ($("in-zl-variant").value === "") $("in-zl-variant").value = "none";
+  }
 }
 
 function collectChannel() {
@@ -1847,6 +1883,13 @@ function collectChannel() {
   } else if (kind === "mobilework") {
     ch.port_file = $("in-port-file").value.trim() || "~/.mobilework/model-proxy-port";
     ch.upstream_api_key = $("in-upstream-key").value.trim() || "proxy";
+  } else if (kind === "zhanlu") {
+    ch.zl_path = $("in-zl-path").value.trim();
+    ch.name_prefix = $("in-zl-prefix").value.trim() || "zhanlu-";
+    ch.agent = $("in-zl-agent").value.trim() || "build";
+    ch.variant = $("in-zl-variant").value.trim() || "none";
+    // 模型表沿用已保存值；新通道使用默认 5 模型
+    if (old && old.models) ch.models = old.models;
   }
   return ch;
 }

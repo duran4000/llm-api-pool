@@ -394,6 +394,33 @@ MobileWork 引擎插件给本地模型代理写 `x-msg-id`（用户轮锚，`msg
 本地代理还会接受 `x-mw-own-msg-id` / `x-mw-parent-msg-id`，但那是子代理场景的父轮归属，
 普通中转调用不需要带。
 
+#### 3.9.2 Zhanlu 本地 CLI 适配器（zhanlu.py，2026-12-14 新增）
+
+Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe` CLI。接入要点：
+
+- **为什么不像 MobileWork 直连网关**：`zl` 的 `zhanlu` provider 上游是
+  `https://ecloud.10086.cn/api/query/aigateway`（中移动云 AI 网关），但配置里拿到的 apiKey
+  是脱敏值（直连报 `Virtual Key expected ... expected to start with 'sk-'`，补 `sk-` 前缀则
+  `token_not_found_in_db`）。鉴权在 zl CLI 内部完成，**没有裸的 OpenAI 代理可供转发**。
+  唯一可用本地接口是 `zl serve` 的 Kilo HTTP API。
+- **鉴权**：`zl serve --port 0` 随机端口，环境变量 `ZL_SERVER_PASSWORD` 决定口令，
+  请求头 `Authorization: Basic base64("zhanlu:<password>")`。适配器**自起并托管**一个
+  serve（自生成 password，不依赖 Electron 那份——它随 Zhanlu 重启会变），
+  `atexit`/`__del__` 回收子进程，避免留孤儿占端口。
+- **调用链**：每次请求 `POST /session`（新建临时 session，不碰用户已有会话）→
+  `POST /session/{id}/message`，body 为 `{model:{providerID:"zhanlu",modelID:"moma/xxx"},
+  agent:"build", variant:"none", parts:[{type:"text",text:...}]}`。
+  `?stream=true` 实测仍一次性返回完整 JSON，流式由适配器自行切分成 OpenAI SSE。
+- **token 口径（重要）**：`info.tokens.input` 是本轮新增输入，`cache.read`（~1.8 万）与
+  breakdown 的 system/rules/skills/tools 是 agent 框架固定开销，**不计入中转 token 统计**。
+  只回吐 `input`/`output`；`breakdown.messages` 是更纯的用户消息 token，可作对照。
+- **模型**：默认 5 个（deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 /
+  glm-5.3-flash / qwen3.6-35b-a3b），以 `zhanlu-` 前缀暴露，Kilo modelID 为 `moma/xxx`。
+- **上下文**：无裸端点可做 preflight，context_probe 如实返回「无裸端点可实测」，
+  配置沿用 MOMA 系列默认 196608，**不伪造实测值**。
+- **配置**：channel `kind="zhanlu"`；model_pool 里 `zhanlu-*` 条目的 providers 指向 channel id
+  `zhanlu`。`config.example.json` 默认 `enabled:false`（新装机需确认 zl_path 再启用）。
+
 ---
 
 ### 3.10 供应商可达性监测（health_monitor.py，2026-12-02 新增）
