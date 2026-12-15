@@ -138,6 +138,16 @@ def apply_config(cfg: dict, app=None):
     # 整池重建会丢失 adapter 的当次调用统计/熔断/会话亲和；迁回来，
     # 保证只有进程冷启动才清零这些计数（历史 token 与最近请求是独立落盘对象）。
     POOL.carry_over(old_pool)
+    # 旧池 adapter 被 atexit 注册的 _cleanup 强引用钉住（__del__ 不触发），
+    # 其懒启动的 zl.exe serve 会一直活到进程退出；carry_over 用完即显式回收。
+    # 只有带 close() 的适配器需要，普通适配器直接交给 GC。
+    for a in getattr(old_pool, "adapters", None) or []:
+        dispose = getattr(a, "close", None)
+        if callable(dispose):
+            try:
+                dispose()
+            except Exception as exc:
+                log.warning("旧通道 %s 资源回收失败：%r", getattr(a, "cid", "?"), exc)
     apply_reasoning_repair(cfg)
     if HEALTH_MONITOR is not None:
         HEALTH_MONITOR.update_config(cfg.get("health_check"))

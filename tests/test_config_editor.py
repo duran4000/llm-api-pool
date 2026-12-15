@@ -177,6 +177,31 @@ def test_protected_and_pool():
     _, errs, _ = validate_config(changed, old_cfg=old)
     check("内置通道改类型被拦截", any("内置通道" in e for e in errs), errs)
 
+    # 2026-12-15：zhanlu 与 mobilework 同属内置通道
+    zl_base = copy.deepcopy(BASE)
+    zl_base["channels"].append(
+        {"id": "zl", "kind": "zhanlu", "name": "Zhanlu", "priority": 4})
+    zl_old = copy.deepcopy(zl_base)
+    zl_deleted = copy.deepcopy(zl_base)
+    zl_deleted["channels"] = [c for c in zl_deleted["channels"] if c["kind"] != "zhanlu"]
+    _, errs, _ = validate_config(zl_deleted, old_cfg=zl_old)
+    check("删除 zhanlu 被拦截", any("内置通道" in e for e in errs), errs)
+    zl_changed = copy.deepcopy(zl_base)
+    zl_changed["channels"][-1]["kind"] = "official"
+    _, errs, _ = validate_config(zl_changed, old_cfg=zl_old)
+    check("zhanlu 改类型被拦截", any("内置通道" in e for e in errs), errs)
+    zl_renamed = copy.deepcopy(zl_base)
+    zl_renamed["channels"][-1]["id"] = "zl-new"
+    cfg_z, errs, _ = validate_config(zl_renamed, old_cfg=zl_old)
+    check("zhanlu 改名允许", not errs, errs)
+    check("废弃 name_prefix 字段被清除",
+          "name_prefix" not in cfg_z["channels"][-1], cfg_z["channels"][-1])
+    zl_stale = copy.deepcopy(zl_base)
+    zl_stale["channels"][-1]["name_prefix"] = "any-old-value"
+    cfg_p, errs, _ = validate_config(zl_stale, old_cfg=zl_old)
+    check("旧配置残留 name_prefix 保存时清掉", not errs
+          and "name_prefix" not in cfg_p["channels"][-1], errs)
+
     # 普通通道可删
     ordinary = copy.deepcopy(BASE)
     ordinary["channels"] = [c for c in ordinary["channels"] if c["kind"] != "official"]

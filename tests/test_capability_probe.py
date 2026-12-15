@@ -172,6 +172,31 @@ def main():
     check("仍记录用量", r9["results"]["image"]["prompt_tokens"] == 15,
           r9["results"]["image"])
 
+    print("== C12 上游故障型 4xx 不得覆盖能力 ==")
+    fault = UpstreamError(
+        UPSTREAM_UNAVAILABLE,
+        '上游 MobileWork 返回 HTTP 400：{"error":{"code":"MW104030003",'
+        '"httpStatus":503,"message":"Model HTTP 503"}}', status=400)
+    p10 = CapabilityProbe()
+    broken = FakeAdapter(accept=("image_url",), fail=fault)
+    r10 = p10.detect(broken, "dsv4.1-flash", "mobilework")
+    check("故障期返回 ok:False", r10["ok"] is False, r10)
+    check("故障期不缓存", p10.get("dsv4.1-flash", "mobilework") is None)
+    check("注明基线失败", "基线请求失败" in r10["detail"], r10["detail"])
+    p11 = CapabilityProbe()
+    mid = FakeAdapter(accept=("image_url",), fail=fault,
+                      fail_kinds=("image_url",))
+    r11 = p11.detect(mid, "dsv4.1-flash", "mobilework")
+    check("中途故障返回 ok:False", r11["ok"] is False, r11)
+    check("中途故障不缓存", p11.get("dsv4.1-flash", "mobilework") is None)
+    check("注明无法完成", "无法完成" in r11["detail"], r11["detail"])
+    # 真正明确拒绝的形态仍按旧口径判为不支持
+    p12 = CapabilityProbe()
+    real_reject = FakeAdapter(accept=())
+    r12 = p12.detect(real_reject, "m1", "c1")
+    check("明确拒绝仍是 ok:True", r12["ok"] is True, r12)
+    check("明确拒绝只标 text", r12["capabilities"] == ["text"], r12)
+
     print("\n=== %d passed, %d failed ===" % (PASS, FAIL))
     return 1 if FAIL else 0
 

@@ -268,7 +268,8 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
 一个 channel 就是一个模型接入来源（供应商接入）。web 和 official 同属 DeepSeek
 的两条接入线路，故底层用「通道」比「供应商」更细一层，但管理页不再混用两种叫法。
 
-**内置通道**：`kind` 为 `web` / `mobilework` 的通道只允许改名（id / name），
+**内置通道**：`kind` 为 `web` / `mobilework` / `zhanlu`（2026-12-15 加入，
+与 mobilework 同为本地内置接入）的通道只允许改名（id / name），
 不允许删除或改类型，`validate_config(raw, old_cfg=...)` 按 kind 计数拦截。
 改名后密钥不丢——`merge_secrets()` 对内置 kind 按 kind 兜底匹配旧通道，
 即使 id 变了也保留账号密码 / token。前端列表对内置通道隐藏「删除」按钮、
@@ -409,17 +410,497 @@ Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe`
   `atexit`/`__del__` 回收子进程，避免留孤儿占端口。
 - **调用链**：每次请求 `POST /session`（新建临时 session，不碰用户已有会话）→
   `POST /session/{id}/message`，body 为 `{model:{providerID:"zhanlu",modelID:"moma/xxx"},
-  agent:"build", variant:"none", parts:[{type:"text",text:...}]}`。
+  `agent` 由配置决定（当前 `build`），`variant:"none", parts:[{type:"text",text:...}]`。
+  build 需配合 `--settings '{"permission":{"*":"allow"}}'` 自动批准权限，否则无人值守的
+  serve 会等工具审批挂到超时（详见文末「build 卡死真因」条目）。
   `?stream=true` 实测仍一次性返回完整 JSON，流式由适配器自行切分成 OpenAI SSE。
 - **token 口径（重要）**：`info.tokens.input` 是本轮新增输入，`cache.read`（~1.8 万）与
   breakdown 的 system/rules/skills/tools 是 agent 框架固定开销，**不计入中转 token 统计**。
   只回吐 `input`/`output`；`breakdown.messages` 是更纯的用户消息 token，可作对照。
 - **模型**：默认 5 个（deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 /
-  glm-5.3-flash / qwen3.6-35b-a3b），以 `zhanlu-` 前缀暴露，Kilo modelID 为 `moma/xxx`。
+  glm-5.3-flash / qwen3.6-35b-a3b），Kilo modelID 为 `moma/xxx`。2026-12-15 起
+  只报裸模型名，与其他供应商一致由资源池追加 `@zhanlu`（见 3.9.9）。
 - **上下文**：无裸端点可做 preflight，context_probe 如实返回「无裸端点可实测」，
   配置沿用 MOMA 系列默认 196608，**不伪造实测值**。
-- **配置**：channel `kind="zhanlu"`；model_pool 里 `zhanlu-*` 条目的 providers 指向 channel id
-  `zhanlu`。`config.example.json` 默认 `enabled:false`（新装机需确认 zl_path 再启用）。
+- **配置**：channel `kind="zhanlu"`；model_pool 里条目的 providers 指向 channel id
+  `zhanlu`（模型名见 3.9.9）。`config.example.json` 默认 `enabled:false`（新装机需
+  确认 zl_path 再启用）。
+- **variant**：`POST /session/{sid}/message` 的 `variant` 是 zl/Kilo 的「模型变体」名，
+  仅当所选模型声明了 `model.variants[variant]` 时才把该组选项（推理强度/思考预算/
+  temperature 等）叠加进调用参数，否则忽略（`zl.exe` 内 `D(W,Y){if(!Y?.variants?.[W])...}`、
+  `variant:A.user.variant?A.model.variants?.[A.user.variant]:void 0`）。
+  `none` 是「不启用变体、用模型默认参数」的哨兵值，**不是关闭推理/思考**；
+  实测 zhanlu.db 的 assistant message 也带 `variant:"none"`。
+
+---
+
+#### 3.9.3 Zhanlu 长任务排障经验总结（2026-12-14）
+
+今天集中打通 Trae → 中转服务 → zhanlu（Kilo / zl.exe）的长任务链路，解决从 4028
+超时到正文渲染的一整串问题。逐条变更记录见文末「系统托盘」章节下各条（19:07 起）。
+这里提炼可复用的排障经验，按「方法论 → 链路层 → 渲染层 → 协作纪律」归类。
+
+**一、方法论：先证据后动手，多次推翻直觉猜测**
+- 每一次「没思考过程」「还是一行」「又出问题」都先查数据再定因，不靠猜。四类主力
+  证据：`~/.local/share/zhanlu/zhanlu.db` 的 part 表、SSE 抓包、`rc_trace`、
+  进程列表时间戳。
+- 被数据推翻的错误假设（记下防重犯）：心跳导致思考丢失（否——是 adapter 从未映射
+  reasoning）；`\n` 导致覆盖（否——真因是 ANSI `\r` 光标码）；内容格式导致单行
+  （否——真因是每帧 id 不同 + Trae 对 auto-router 固定把 reasoning 压成单行）。
+- **区分代码版本流**：用户贴的「又出问题」段落，靠段内进程列表的 PID 启动时间
+  （如只有 60172、无 66736）判定它是重启前建立的旧 SSE 流，而非新代码失效。
+  排障第一步永远是确认「当前 8090 到底跑的是哪个 PID、哪版代码」——比看现象更可靠。
+- 复现手段：用真实 session 数据跑一遍格式化/拼接逻辑，输出「围栏黏行数 / 标记裸露数」
+  这类可计数判据，避免靠肉眼在聊天窗口里判断格式对不对。
+
+**二、链路层：超时、API 语义、进度可观测、取消**
+- **超时谁先谁说了算**：4028 是 Trae 客户端约 90s 读超时先断，中转 `timeout=600`
+  根本没触发。解法是 SSE 注释帧 `: ping` 每 15s 保活（`ZHANLU_HEARTBEAT_*`，仅
+  zhanlu + stream），不是调大服务端 timeout。通用经验：长任务报超时先分清「客户端
+  读超时」和「服务端总超时」，对策完全不同。
+- **代理 HTTP API 必须先实测响应结构**：`POST /session/{sid}/message` 只返回最后一条
+  message，多轮 reasoning 全丢；`GET` 才返回完整历史。凭文档或想当然必踩坑。
+- **本地 agent 的 SQLite 是进度观测的黄金数据源**：zhanlu.db 的 part 表边执行边写
+  （reasoning 每 1~3s 一条、tool 有 `running→completed` 就地更新），WAL 模式只读查询
+  不阻塞写入。按 `session_id` 隔离、双游标 `time_created`+`time_updated` 增量读
+  （只看 created 会漏掉 tool 的完成态），callID+status 去重。这是「1 小时任务全程
+  静默」的正解：无需上游改造即可实时出进度。
+- **去重 bug 的教训**：`yield chunk` 写在循环外，跳过逻辑只作用内层，导致实时进度
+  推过后结果里同一 reasoning 重复出现。改成纯函数 `_zhanlu_filter_chunks()` 逐帧
+  重组 + 测试固化。凡「转发 + 过滤」的流处理，逐帧重组比就地 continue 可靠。
+- **断开 ≠ 停止**：`asyncio task.cancel()` 只取消包装，线程池里的 `adapter.chat`
+  仍阻塞在 HTTP 上，Kilo 已下发的命令照跑；重试又新建 session → 新旧命令并行。
+  从 zl.exe（Nuitka 打包）内嵌 SDK 提取到 `POST /session/{id}/abort`，已在客户端
+  断开时自动调用。通用经验：取消链路必须一路贯通到真正的执行体，否则只是「不再听」。
+- **手动 abort 的坑**：鉴权密码在 serve 进程环境/内存里（自生成）；session id 必须用
+  完整值，截断尾部会让 abort 返回 404。
+
+**三、渲染层：客户端是黑盒，用实验逼近**
+- Trae 把 `reasoning_content` 固定渲染成单行状态提示（auto-router 尤其如此），正文区
+  `delta.content` 才按 Markdown 多行渲染 → 进度最终改走 content 双通道
+  （reasoning 保留、content 多行，`ZHANLU_PROGRESS_AS_CONTENT` 可回退）。
+- **回传污染**：content 进度会被当助手正文回传历史、挤掉真实指令并误导 Kilo
+  （很可能就是「模型循环」诱因）。用 `<!--zl-progress-->` 标记包裹 + 回传时
+  `_strip_progress()` 剥离。双向数据流一定要考虑「发出去的东西会被回传」。
+- **Markdown 渲染的三个坑**：① Windows 命令输出是 GBK，按 latin-1 解成乱码，叠加
+  ANSI 光标码与 PowerShell CLIXML 噪声 → `_fix_mojibake()` + 清理，命令/输出包进
+  code fence；② CommonMark 要求闭合围栏独占行，围栏紧贴 HTML 注释会导致代码块不闭合、
+  标记裸露在正文 → 标记帧前后加 `\n`；③ 外层围栏被工具输出自带的 mermaid 代码块
+  （同为三反引号）提前闭合 → 围栏长度自适应（`max(3, 最长反引号串+1)`）+ 正则行首
+  锚点/反向引用，只按同长度成对围栏切块。
+- 正文通道切片无收益（Markdown 把连续 delta 拼接后统一渲染），已从 24 字切片改为
+  整段一帧，减少 SSE 帧数与中间态重排。
+
+**四、协作与发布纪律（用户明确要求，长期有效）**
+- 所有改动严格隔离：`adapter.kind=="zhanlu"` 且 `stream=True` 路径，其他通道
+  （mobilework / official）一行未改；心跳、进度、abort 均是 zhanlu 专属。
+- Token 统计**永不重置**；重启需单独授权；提交 / 推送另行授权，不擅自执行。
+- 每个修复都补独立测试脚本固化，并逐个跑全量测试脚本确认无回归（当前 34 个）。
+- 进度内容**不打码**（IP / 路径 / 命令原文保留），只清编码与包裹格式。
+
+**当前状态**：以上改动最终均已重启加载生效（最后 23:37 重启，PID 69688）；
+未提交、未推送。
+
+#### 3.9.4 600s 超时不等于任务结束（2026-12-15）
+
+- **现象**：Trae → auto-router → zhanlu 的超长任务，中转「最近请求」只有
+  `Zhanlu serve 超时`（latency≈600s、pt=0），没有成功记录。但 zhanlu.db 显示
+  `ses_d8ac166...`、`ses_d8ab8332...` 的 part 一直写到 00:14~00:16（任务从
+  23:49 起跑，远超 600s），说明 Kilo 任务并未结束。
+- **根因**：心跳已解决客户端 90s 读超时后，`adapter._request()` 对**所有** zl HTTP
+  调用都用通道级 `timeout=600`。而 `POST /session/{id}/message` 是长轮询：agent 执行
+  期间上游一个字节都不回，`urlopen(timeout=600)` 到点抛 socket timeout；上层按失败
+  记 `ok=False`，但 zl.exe 里的 agent 根本没收到取消。代理"放弃听"≠"任务停止"。
+  600s 这个数字是中转自己设的，不是 zl.exe 的任务上限。
+- **修法（仅 zhanlu）**：给 message POST 单独加 `long_task_timeout`（默认 86400s/24h，
+  配置可覆盖）；`_request(..., timeout=...)` 显式透传给 `urlopen`。建连/短请求/GET
+  历史仍用普通 `timeout`，不受影响。这样 POST 一直等到 agent 真正收尾，成功记录与
+  token 按真实 `info.tokens.input/output` 入账；只有用户在 Trae 停止时才由底层
+  `/abort` 结束任务。
+- **配置面**：`config_editor` 增加 `long_task_timeout` 校验；管理页 zhanlu 编辑器加
+  「长任务等待(秒)」字段（默认 86400），`config.example.json` 同步。普通 `timeout`
+  仍保留 600，用于短请求，语义不再混淆。
+- **重启插曲**：用 `BridgeService().restart()` 重启时，`_pid_on_port()` 里
+  `subprocess.run(..., text=True)` 按 UTF-8 解中文 Windows 的 `netstat` 输出，抛
+  `UnicodeDecodeError` 后 `.stdout` 为 None，stop 卡在旧 PID 没杀掉。已加
+  `encoding="utf-8", errors="replace"` 和 `or ""` 兜底（ASCII 的端口/PID 不受影响）。
+- **断开/abort 诊断日志（2026-12-15 00:58 补）**：给 zhanlu SSE 的 `finally` 与
+  `abort_session()` 加了 `pool.routes` / `pool.zhanlu` 日志：建 session 记 sid、
+  SSE 生成器被关闭记 `SSE disconnect`、abort 调用记 begin/ok/failed。不触发就说明
+  客户端 TCP 没断（Trae「结束对话」不等于关闭 HTTP 连接）；触发会写进 `pool.err.log`
+  与管理页内存日志。
+- **状态**：代码已改，测试 `tests/test_zhanlu_long_wait.py` 14 PASS；00:33:51 已重启
+  （PID 60476），healthz 200，模型列表正常（auto-router 与两个 zhanlu 模型 @zhanlu）。
+  未提交；旧 PID 69688 的两个 zl.exe 已随重启回收，当前只剩新服务自起的一个。
+
+#### 3.9.5 「停止后继续」自动清理同一对话旧任务（2026-12-15）
+
+- **现象与根因**：Trae 点「停止」只是停止 UI 消费，**不关闭 SSE 的 TCP 连接**。
+  用 1s 采样跟踪（连接状态 + 会话 part + 中止日志）复现两次：会话
+  `ses_d8a7ccb6...`、`ses_d8a4cf4e...` 在点停止后，Trae 连接始终 `ESTABLISHED`
+  （`conns=3`），8090 上没有任何 CLOSING/CLOSE_WAIT/新请求，服务日志也没有
+  `SSE disconnect` / `abort`；part 与 `progress.log` 继续稳定增长直到 45 步跑完。
+  Starlette 1.10 的 `is_disconnected()` 只查 ASGI 队列里的 `http.disconnect`，
+  该事件由 uvicorn 读到 socket EOF/RST 才发；连接没断就永远等不到。SSE 又是
+  单向协议、客户端不推心跳，服务端写 7 字节 `: ping` 也不会报错。
+  **结论：靠中转侧被动检测无法做到「点停止立即停」**，这是客户端行为 + 单向
+  协议决定的，不是代码 bug。
+- **可行替代**：在下一次请求到达（「继续 / 重试」）时，清理同一对话仍在跑的旧任务。
+  中转每次 `chat()` 都 `_new_session()` 新建 Kilo session，不复用；连续性靠
+  `_messages_to_parts()` 重放 Trae 的完整 messages 历史。所以「新建会话」正是
+  识别并清理旧任务的时机。
+- **对话识别**：请求里没有对话 ID（OpenAI 协议不带，Trae 没加自定义头），
+  `client_ip` 全是 127.0.0.1、亲和 key 也是 `auto-router|127.0.0.1`，**所有对话
+  共用一个 key**。`zhanlu_diag.jsonl` 显示同一对话重发时逐条消息长度序列一致、
+  不同对话不同，因此用 messages 逐条规范化 hash 序列作为「对话指纹」。
+  规范化：content 为 list[text] 时拼文本；assistant 正文剥离
+  `<!--zl-progress-->...<!--/zl-progress-->`（中转注入、回传时可能带/不带）。
+  **注**：此处「逐条 hash 序列」的粒度后被实测证伪并改为文本前缀，见 3.9.6。
+- **安全硬规则**（用户明确要求：a、b 都有后台任务时，在 a 点停止再继续，
+  **绝不能杀掉 b**）：
+  - 候选 = 活跃会话中指纹是本次请求的**严格前缀**（候选长度必须小于本次），
+    且候选指纹长度 >= 2（排除只有 system 的通用前缀）。
+  - 恰好 1 个候选 → abort 它；0 个（历史被改写/首条不同）或 >= 2 个
+    （a、b 同提示词并列）→ **一个都不 abort**。
+  - 「严格」不能放宽成允许等长：同一对话「继续」必然在历史末尾追加内容
+    （被中断的 assistant 半截 / 续接指令），所以新请求一定更长；若允许等长，
+    两个用相同提示词先后发起的独立对话会被后到者误判成前者的「继续」而误杀。
+  - 失败模式固定为「漏清（旧任务多跑一会）」，绝不变成「杀错会话」。
+- **实现**：新增 `app/zhanlu_sessions.py`（`fingerprint()` + 线程安全的
+  `SessionRegistry` + 进程内单例 `ACTIVE_SESSIONS`）。`chat()` 在 `_ensure_server()`
+  之后、`_new_session()` 之前按严格前缀匹配并 abort 唯一旧会话（先结束后继续），
+  随后 `register(sid, fp, self.abort_session)`；登记时绑定**创建该会话的
+  adapter 的 abort 方法**（多通道各有自己的 zl serve 端口/口令）。
+  `try/finally` 保证正常、异常、被 abort 三条路径都 `finish(sid)` 注销。
+  abort 走既有 5s 短超时尽力而为，失败不阻断本次对话，只记 warning。
+- **配置**：`auto_abort_stale`（bool，默认 true），`config_editor` 校验、
+  管理页 zhanlu 区复选框、`config.example.json`、实际 `config.json` 均已同步。
+  关掉即恢复纯被动等 TCP 断开。其他通道零改动。
+- **测试**：`tests/test_zhanlu_stale_abort.py` 44 项，重点固化 a/b 双活跃只清 a、
+  同提示词并列不清、等长平级请求不清、历史改写不清、先 abort 后 new_session、
+  异常路径仍注销、开关关闭不清理。全量 36 个测试脚本通过。
+- **真实端到端验证（2026-12-15 08:18，PASS）**：重启后直接发两个真实长任务
+  （a/b 首条 user 不同，各执行 `Start-Sleep 40`），再发 a 的「继续」请求
+  （a 历史 + assistant 半截 + 「继续」）。日志 `stale match chosen` /
+  `stale cleanup begin` / `stale cleanup abort ok=True` 全部只指向 a 的 sid；
+  a 的 part 为 `tool error`（确被中断），b 的 part 为 `tool completed` +
+  `step-finish` + 最终正文（完整跑完 40s，全程无 error、未出现在任何清理日志）。
+  验证结束 abort 掉本次全部 session，25s 后 part 无新增，`healthz=200`。
+  注意：Kilo 的 tool part 在 `Start-Sleep` 期间不推进 `time_updated`，存活判据
+  要用「最终 tool completed」而不是「采样窗口内时间戳推进」，否则会误判。
+- **已知副作用 / 边界**：abort 异步生效（返回 true 后 agent 还要收尾，实测多一条
+  `tool error`），新旧 session 有几秒重叠；被清理的旧请求 SSE 连接未断，`finally`
+  不走「客户端断开」分支，可能记一条内容不完整的记录；同提示词或历史被改写时
+  保守不清理。上述验证用的是构造请求，Trae 真实「继续」按钮的历史形态仍建议
+  再观察一次日志 `stale match / stale skip` 确认命中。**该实测已于 09:03 完成，
+  结论是踩空，修复见 3.9.6。**
+
+---
+
+#### 3.9.6 Trae 真实「继续」形态导致指纹踩空及修复（2026-12-15 09:03~09:10）
+
+- **实测经过**：用户在 Trae 单会话 a 发长任务（09:01:48，`ses_d88c7b044ffe40PUthp10hYB4c`），
+  点终止后在同一会话发「继续」（09:03:09，`ses_d88c6763effevEz6GxF3FrTch0`）。
+  日志 `stale skip: req_fp_len=2 candidates=0 (need exactly 1)`，两个会话
+  都在跑：09:06 时 a 35 parts、继续会话 27 parts，均 `tool running`；
+  `progress.log` 交错写入到 `step=10/45`，**新旧并行，自动清理未生效**。
+  无 b 会话，与「防误杀保护」无关，纯粹是匹配粒度错。
+- **证据（DB 首个 text part 逐字比对）**：a 的文本 37467 字符，继续请求 38281
+  字符，**a 全文是继续请求的完全严格前缀**，多出的 814 字符是
+  `\n\n[Request interrupted by user]` + `<system-reminder>…` +
+  `<user_input>\n继续\n</user_input>`。诊断日志 `zhanlu_diag.jsonl` 也显示
+  `n_msg` 前后都是 2，`lens` 由 `[15053, 22405]` 变 `[15053, 23219]`。
+  **结论：Trae 的「继续」不追加新 message，而是把中断标记与「继续」塞回
+  原来那条 user 消息末尾。** 按「messages 逐条 hash 序列 + 条数严格前缀」的
+  旧指纹必然 candidates=0（条数不变、第 2 条 hash 已变）。
+- **修复**：`app/zhanlu_sessions.py` 的 `fingerprint()` 改为返回**规范化文本流**
+  （`role\x00content` 用 `\x00` join，**末尾绝不加分隔符**——否则旧文本末尾的
+  `\x00` 会破坏同条 user 追加的前缀关系，这是改第一版时又踩到并修掉的坑）。
+  `pick_victim()` 用 `cur.startswith(cand)` + 严格更短判定。
+- **新增形态判定 `_is_continuation()`**（防误杀的关键补丁）：末尾不加分隔符后，
+  「b 的提示词恰好以 a 的提示词为前缀」在纯文本层也会成立。要求追加段满足
+  两种形态之一才算续接：① 追加了新消息（`\x00<role>\x00` 边界）；
+  ② 含 Trae 中断/续接标记（`[Request interrupted by user]` / `<user_input>`）。
+  平级提示词的普通延长一律不算，`MIN_FINGERPRINT_LEN=200` 继续排除健康探测。
+  「严格更短 + 唯一候选 + 0/≥2 不清」三条硬规则不变。
+- **测试**：`tests/test_zhanlu_stale_abort.py` 扩到 66 项，新增 [G] 组固化
+  09:03 真实形态（同条 user 追加、条数不变）、a/b 双活跃只清 a、同提示词并列、
+  等长平级、**前缀式平级延长不误杀**、不同续接指令仍命中，以及 `chat()`
+  集成走真实形态的 abort→new_session 顺序。全量 36 个测试脚本通过、
+  `py_compile` 通过、实际 `config.json` 校验 0 错误。
+- **真实端到端复验（09:20，PASS）**：用**同条 user 追加中断标记**的形态重跑
+  a/b 双长任务 + a「继续」。`stale match chosen` / `stale cleanup begin` /
+  `stale cleanup abort ok=True` 全部只指向 a 的 sid；a 的 part 为 `tool error`，
+  b 为 `tool completed` + `step-finish` + 最终正文（完整跑完 40s、无 error）。
+  验证结束 abort 掉本次 3 个 session，25s 后 part 无新增，`healthz=200`。
+- **状态**：09:19:12 重启生效（PID 85204），日志字段已从 `fp_len` 变为
+  `chars` / `req_chars`，可据此判断是否加载新代码。`auto_abort_stale` 仍为
+  true，配置与 Token 未动，未提交、未推送。
+
+#### 3.9.7 Trae 云端定时重放长任务：确诊与 A+B 双重防护（2026-12-15 11:22~11:53）
+
+**现象**：不发任何新指令、不切会话、不动窗口，长任务跑到约 5 分钟时 Trae 突然
+多出一个「思考中」，后台出现第二个、第三个同样的任务（progress.log 出现多套
+step 序列交替，还被新任务初始化清空）。
+
+**确诊证据（只读探针 `zhanlu_replay_probe.py`，11:08:54~11:48:55）**：
+- 三条请求 `lens=[15053,17097]`、`chars=32163` 逐字相同：11:22:18.349 /
+  11:27:34.151 / 11:32:50.464，间隔 315.80s / 316.31s；`followup=False`、
+  无新增 message。每次都是 Trae CN.exe **新端口**（45304→54215→56773）、
+  新 sid、新 stream_id，model 名会变（v4.1-flash → latest-flash，独立重新选路）。
+- 两次重放时刻的 `window1/renderer.log` 几乎空白：无 `chat sendMessage`、
+  无 `MetadataHandler`、无 `tryResumeSubscription`、无 `sessionChanged`。
+  最后一次 metadata 是 11:22:17，重放没产生新 turn —— 同一个 in_progress
+  turn 被后端重试，与 UI 层操作、窗口焦点、切会话、「思考当正文」都无关。
+- `MetadataHandler` 原始记录：`agent_task_service_strategy:"cloud_agent"`、
+  `status:"in_progress"`、`chat_process_version:"v4"`、`base_url` 指向 8090：
+  任务由 Trae 云端编排，本地只是代理 LLM 请求与执行工具。
+- **~300s 看门狗**：Trae 记 `svr_06_platform_first_token_timing:15099` →
+  首个有效帧约 11:22:33.447，到 11:27:34.151 恰好 300.704s；第二次
+  11:27:34.151+15.1s 首帧 → 11:32:50.464 恰好 301.214s。所以 316s 周期 =
+  300s 静默超时 + ~16s 首帧延迟。交叉验证：10:42 那轮 89s、10:53 那轮约
+  257s 都未跨 300s，均未重放。
+- **为何静默 5 分钟**：zhanlu 的 `part` 表在 `Start-Sleep` 期间不更新（原会话
+  parts 只到 11:22:29 `tool running`），`ZhanluProgress.poll()` 双游标读不到
+  新行，`_emit_progress` 不发帧，`gen()` 每 15s 只 yield `: ping`（SSE 注释帧）。
+  注释帧能重置 socket 读超时（当初修 4028 靠它），但**不是有效 `data:` 事件**，
+  云端看门狗不认。
+- **正面反证**：11:32:50 那个会话的模型自发改成「分批 + 分离进程 + 每次约
+  5 分钟轮询监控」，parts=56、一直更新到 11:45:50，**最大静默 242.1s**，
+  从未跨过 300s，此后到探针结束没有第四次重放。说明「让流不静默」有效。
+  （也不能完全排除「重试上限 2 次」，但 300s 阈值与数据更贴合。）
+
+**历史数据佐证**：`zhanlu_diag.jsonl` 里同 `lens` 形态的重复间隔集中在
+90.04 / 213~219 / 421.83 / 479.94 / 603.00~603.03 / 1005.74 秒，属分档重试 +
+处理开销，不是单一 1000s 阈值。
+
+**方案 A（兜底，`zhanlu_sessions.py` + `chat()`）**：
+`select_duplicate(fp)` 找「指纹完全相等 + 长度 ≥200 + 会话年龄 ≥120s + 恰好
+1 个候选」的活跃会话；命中时 `chat()` 直接返回**空终态**（`_duplicate_result`，
+空 content + finish_reason=stop、usage 全 0），不建 session、不调 `/message`、
+**不 abort 任何已有会话**。年龄门槛与唯一候选是「宁可漏、绝不误拒/误杀」的
+保护：用户手动在 a/b 两会话短时间内用同一提示词不会被拦。开关 `dedupe_replay`
+（默认 true）。注意去重路径不调 `on_session`，`session_id[0]` 保持 None，
+SSE `finally` 不会误 abort 原任务。
+
+**方案 B（治本，`routes.py`）**：
+`silent_keepalive_sec`（默认 60s，0 关闭）。`gen()` 记 `last_data`（上次有效
+`data:` 帧时刻），进度帧会刷新它；静默超过阈值时补一帧
+`_keepalive_content_frame()`，文本包在 `<!--zl-progress-->` 标记块内，走
+content 单通道、不设 `pushed_reasoning`。标记被 `fingerprint()` 与
+`_strip_progress()` 剥离，不污染对话指纹与 Kilo 上下文；`completion_parts`
+只在 usage 全 0 时用于估算，正常 zhanlu 成功路径有真实 tokens，不受影响。
+日志关键字 `zhanlu silent keepalive` 可验证生效。
+
+**配置链路**：`config_editor`（`dedupe_replay` bool / `silent_keepalive_sec` float
+min=0）、`admin.html` 两个控件 + hint、`config.example.json`、实际 `config.json`
+都已补齐；Token 未动，不改记账口径（用户明确要求终止/被拦都不单独开口径）。
+
+**测试**：`tests/test_zhanlu_stale_abort.py` 加 [H] 组 16 项（82 PASS），
+`tests/test_zhanlu_heartbeat.py` 加 [K] 组（27 PASS）。
+止血：11:53:37/38 对两个重放 sid 调 `/abort` 返回 true，part 落
+`tool error 'Tool execution aborted'`，原任务未受影响。
+
+#### 3.9.8 A+B 实测、保活降噪与进度双通道开关（2026-12-15 13:02~14:31）
+
+**上线验证**：13:02:15 重启（PID 94168），启动日志出现 `duplicate skip` 即新代码
+已加载。13:11:13 真实长任务（40 轮 × 15s）上 B 按 60s 节奏发 9 帧保活
+（13:12:28~13:20:28），`REPLAY!!!` 0 条、无新 sid、端口 52813 未变，40/40 正常
+收尾；A 的 `duplicate match` 未被触发（B 已把重放掐在源头）。
+
+**保活文本的代价与降噪**：保活帧是中转本地拼的 `data:` 帧，不经过模型、
+不进 `completion_parts`，零上游 token；文本包在 `<!--zl-progress-->` 标记块内，
+`_strip_progress()` 与 `fingerprint()` 都会剥离。14:13:51 那轮是 B 上线后第一次
+带着保活历史回来的真实请求（DIAG 多出 3089/1086 两条消息），实测写进 Kilo 的
+parts 共 36062 字符、`[进度]` 0 处、`<!--zl-progress-->` 0 处 —— 剥离链路端到端
+生效。真正代价是 Trae 正文区/云端历史多一份显示文本（单帧 83 字符），故
+14:09:51 走管理页保存接口把 `silent_keepalive_sec` 60 → 240 热重载（未重启，
+密钥与 Token 未动）；14:17:04 那轮 20 轮 × 15s 只发 1 帧
+`silent=240.1s elapsed=255.1s`，仍覆盖 300s 看门狗点，无重放。
+
+**「思考能折叠了、又重复出现在正文」**：不是回归，是两处老兼容开关叠加。
+`ZHANLU_THINKING_MODEL_NAME="deepseek-reasoner"` 一直伪装推理模型名，早期
+Trae 不认、把 `reasoning_content` 压成单行，才加 `ZHANLU_PROGRESS_AS_CONTENT`
+把同一段进度再推一路 content 以便多行显示；现在 Trae 认了这个推理名、思考
+渲染成可折叠块，正文那份就成了重复。Trae CN.exe 修改时间 12-14 16:24 未变，
+更可能是云端渲染开关/缓存生效。
+
+**改法（配置项，可热重载切回）**：新增 zhanlu 通道配置 `progress_as_content`
+（默认 **false**）。`ZhanluAdapter.progress_as_content` 承载，
+`routes._zhanlu_stream_with_heartbeat` 按当次请求的 adapter 用
+`getattr(adapter, "progress_as_content", ZHANLU_PROGRESS_AS_CONTENT)` 读取，
+`_emit_progress` 据此决定是否补 content 帧；模块常量作为无该属性时的回退，
+也改为 False。因为值挂在 adapter 上、`apply_config` 会整池重建，**管理页保存
+即刻生效，之后切换无需重启**。链路：`config_editor`（bool，默认 false）、
+`admin.html` 控件 + hint + 填充/保存、`config.example.json`、实际 `config.json`。
+关闭后只走 `reasoning_content`；`_keepalive_content_frame()` 是独立路径，240s
+保活与 300s 看门狗防护、A 的去重、abort 逻辑、token 口径全不受影响。
+
+**测试**：`test_zhanlu_progress_slice.py` 32 PASS（F7 改为断回退默认与 adapter
+读取）、`test_zhanlu_heartbeat.py` 加 [P] 组 6 项（33 PASS）、
+`test_zhanlu_stale_abort.py` 加 [I] 组 9 项（91 PASS）；36 个脚本全通过，
+`py_compile` OK，实际配置校验 0 错误。代码改动需重启加载，未提交、未推送。
+
+#### 3.9.9 模型名统一为「模型名@通道」+ zhanlu 内置化（2026-12-15）
+
+**问题**：zhanlu 早期把通道名当模型名前缀塞进模型 id，池子再追加 `@通道`，
+对外成了「通道名-模型名@通道」；其他供应商都是
+`模型名@供应商`（如 `dsv4.1-flash@mobilework`）。模型名重复带来源信息，且和
+「模型身份 = 模型名 + 供应商」的口径冲突。
+
+**改法**：彻底删除「模型名前缀」机制，只保留裸模型名。
+- `ZhanluAdapter` 去掉 `name_prefix` 参数/属性，`list_models()` 上报裸名，
+  `_resolve()` 直接按裸名或 `moma/xxx` 查表；`from_config` 不再读该字段。
+- `model_probe.probe_zhanlu`、`config_editor._validate_channel`（保存时
+  `pop` 掉历史残留字段）、`admin.html`（删除输入框/填充/保存/hint）、
+  `config.example.json` 同步；运行中配置删掉该字段、model_pool 的 4 个条目去前缀。
+- **统计迁移**：磁盘 `token_ledger.json` 的 `by_model` 里 zhanlu 通道的旧明细
+  一次性改名并合并（同键只累加明细、总量字段一字未动），
+  `scripts/migrate_ledger_names.py` 执行；`TokenLedger._load()` 另有按
+  「通道 id + 连字符」动态识别旧名的幂等归一兜底，防运行中的旧进程写盘回写。
+  实测 4 条明细改名后总量、明细合计均不变。
+- 对外经 `aggregate_models()` 变成 `deepseek-v4.1-flash@zhanlu` 等；请求侧
+  `parse_model_ref()` 切出 `base_model` 与 `cid_hint=zhanlu`，`call_body.model`
+  仍是裸名，`_resolve()` 命中 `moma/xxx`，链路无变化。
+
+**内置通道**：`config_editor.PROTECTED_KINDS` 与 `admin.html` 的
+`PROTECTED_KINDS` 加入 `zhanlu`。与 mobilework 一致：可改名（id/name）、
+可启停，不可删除或改类型；前端隐藏删除按钮并禁用类型下拉，后端按 kind
+计数兜底拦截。理由：管理页没有新增 zhanlu 通道的入口，删掉后
+`zl_path` / `agent` / `variant` 等专属字段无法重建。
+
+**variant=none 与两个防护的关系**：见 3.9.2 的 variant 条目；
+`silent_keepalive_sec`（B，预防）与 `dedupe_replay`（A，兜底）**建议同时开**：
+保活把「无有效 data 帧」的静默打断在 240s，早于 Trae 云端约 300s 看门狗；
+但保活可被关掉/调大、网络重连或其他客户端重试仍可能原样重放，A 的命中条件
+极严（指纹完全相同 + 长度≥200 + 年龄≥120s + 恰好 1 候选），误杀风险低，
+保留只是多一层保险，正常路径不会触发。实测 B 生效期间 A 全程未命中。
+
+---
+
+#### 3.9.10 管理页供应商身份配色（2026-12-15）
+
+**问题**：多个表格都用 `badge info` / 状态色显示供应商 id，一列里所有供应商同色，
+且身份色与「成功/警告/失败」的状态色混用，扫表时分不清哪条属于哪个供应商。
+
+**改法**（仅 `app/ui/admin.html`，后端零改动、刷新页面即生效）：
+- `_PROVIDER_COLORS` 12 色板 + `ensureProviderColors(ids)`：按 cid **排序后依次分配**
+  稳定色号，不哈希取模（哈希会撞色，与「来源程序配色」同一教训）；新 id 出现时
+  全表按排序重排，同一批数据里不同供应商颜色必然不同。前 8 色刻意避开
+  `badge.ok/warn/err` 的绿黄红，避免身份色被误读成状态。
+- `providerBadge()` 输出「底色/字色 = 供应商身份」，状态信息不丢：概览资源池 badge
+  与配置页资源池 chip 的状态小字用 `providerStateFg()` 的状态色，
+  chip 的 `st-*` 类保留供样式/调试，底色由 inline style 覆盖。
+- `loadOverview()` / `loadConfig()` / `loadRecent()` 先汇总 adapters、model_pool、
+  token 明细、recent 的 source/fallback_from 建色表，所有列表共用：
+  概览模型资源池 / Token 用量 / 供应商状态、请求历史、配置供应商列表 /
+  资源池 chips / 模型检测下拉与结果表、降级自标注。
+- `renderTokenByModel()` 保持自包含（可按函数名抽到 node 单跑）：
+  第三参数 `colorMap` 传全局色表，未传时函数内用局部色板兜底。
+
+**验证**：`node --check` OK；取真实 `/admin/api/overview` 与 `/admin/api/config`
+数据在 node 里桩跑渲染，8 个供应商 8 种底色，7 类列表 + 检测下拉/结果表的
+cid→底色与全局色表全部一致；36 个 Python 测试脚本全通过。
+
+---
+
+#### 3.9.11 两日 zhanlu 关键经验总览（2026-12-14~15）
+
+3.9.2~3.9.10 是逐条变更与实测记录。本节只留**可复用的判据、索引与常识校准**，
+细节回查对应小节；3.9.3「四、协作与发布纪律」长期有效，这里只列增量。
+
+**一、索引：现象 → 结论 → 出处**
+
+| 现象 | 关键结论 | 详见 |
+| --- | --- | --- |
+| 4028 / 90s 断开 | 客户端读超时，SSE `: ping` 每 15s 保活即可 | 3.9.3 |
+| 600s 报超时但任务还在跑 | 中转自己的 `urlopen` 超时；`POST /message` 单列 86400s | 3.9.4 |
+| 点「停止」后后台继续 | TCP 不断、SSE 单向，服务端无法被动检测；只能下次请求时清理 | 3.9.5 |
+| 「继续」时新旧任务并行 | Trae 把中断标记塞回同一条 user；改用文本流严格前缀 | 3.9.6 |
+| 不动窗口也自动重发长任务 | Trae 云端约 300s 无有效 `data:` 帧的看门狗，~316s 逐字重放 | 3.9.7 |
+| 思考折叠后正文重复 | 两处老兼容开关叠加，`progress_as_content` 可热重载关掉 | 3.9.8 |
+| 模型名带 `zhanlu-` | 统一裸名 + `@通道`，统计明细跟着改名不重置 | 3.9.9 |
+| 各列表供应商同色 | 按 cid 排序分配稳定身份色，状态色留给状态小字 | 3.9.10 |
+
+**二、最容易重犯的判据（记口诀，别再靠直觉）**
+1. **三种超时不能混**：客户端读超时（90s）→ 心跳；中转总超时（600s）→ 长任务专用超时；
+   Trae 云端看门狗（300s）→ 有效 `data:` 帧。**`: ping` 是注释帧，只保 socket，
+   不重置云端看门狗**，这一种曾被误当成万能保活。
+2. **断开 ≠ 取消**：`task.cancel()` 只停包装，必须一路贯通到 `POST /session/{id}/abort`；
+   同理「代理放弃听」不等于 agent 停了（600s 那次就是）。
+3. **判定"同一对话"用文本流严格前缀**，不用 messages 逐条 hash 序列；join 末尾
+   绝不加分隔符，否则同条 user 追加会破坏前缀关系。
+4. **宁可漏，绝不误杀/误拒**：清理与去重都要求「唯一候选」，0 或 ≥2 一律不动；
+   失败模式固定为「旧任务多跑一会」，不变成「杀掉 b 会话」。
+5. **双向数据流要考虑回传**：content 进度会被当助手正文回传，必须
+   `<!--zl-progress-->` 包裹 + `_strip_progress()` 剥离，指纹计算也要剥离。
+6. **先确认进程加载的是哪版代码**：PID 启动时间、启动日志字段
+   （`fp_len` → `chars`）、`duplicate skip` 之类标记，比看聊天窗口现象可靠。
+
+**三、安全与统计的三条硬规则**
+- 清理旧任务：严格更短 + 唯一候选 + 长度 ≥2（`auto_abort_stale`）。
+- 去重重放：指纹完全相等 + ≥200 字符 + 会话年龄 ≥120s + 唯一候选，命中返回
+  **空终态**（不建 session、不调 `/message`、不 abort、不调 `on_session`）。
+- Token **永不重置**，且 aborted / 被去重拦截都**不单独开口径**：真实消耗照计，
+  人为终止算成功；改名只迁移 `by_model` 明细键、总量字段一字不动。
+
+**四、常识校准（聊清了、但不需改代码）**
+- **官方 Zhanlu 客户端不必常开**：登录态在磁盘
+  （`~/.local/share/zhanlu/` 下 `auth_zhanlu.json`、`.zhanlu-auth.key`、
+  `.zhanlu-device.json`、`zhanlu.db` 等），`zl serve` 自己刷新——可见
+  `auth_zhanlu.json` 带 `.tmp` 原子写临时文件、`.auth-locks` / `.client-auth-locks`
+  持续更新（12-15 16:28 仍在刷新）。GUI 只在首次登录 / 凭据过期重登时需要。
+  当前 GUI（10608）、GUI 自起的 serve、pool 自起的 serve 三者并存，
+  **尚未做关掉 GUI 的完全对照实验**。
+- **Kilo 不是「思考完再执行」**：短思考 → 工具执行 → 再思考交替（抽样会话
+  143 parts 中 reasoning 30 / tool 50 / step-start 31 / step-finish 31 / text 1）。
+  中转把 reasoning 与 tool 进度**统一推 `delta.reasoning_content`**，正文只留最终
+  回答与 240s 保活，所以「执行过程也算思考过程、下面没有其他输出」是映射设计，
+  不是丢内容。
+- **推理模型标志一直有效**：`deepseek-reasoner` 伪装名 Trae 始终认，进行中把思考
+  压成单行且不可折叠、完成后才变可折叠块，是与 zhanlu 通道配合的渲染限制；
+  用户明确决定保持这个状态。
+- `variant=none` 是「不启用模型变体、用默认参数」的哨兵值，**不是关闭思考**（3.9.2）。
+- 保活文本是中转本地拼的帧，**零上游 token**、不入 Kilo parts，但会显示在 Trae
+  正文/云端历史，故 `silent_keepalive_sec` 由 60 降到 240 降噪（仍早于 300s 看门狗）。
+
+**五、配置与发布纪律（新增教训）**
+- **管理页保存会用「当前进程的代码」整份写盘**：15:46:44 一次保存把刚改好的裸名
+  回滚成 `zhanlu-` 前缀，还改了资源池启停，因为服务仍是旧代码（旧 `_validate_channel`
+  把空前缀回写成 `zhanlu-`）。与 3.13「改配置先停托盘再写盘」同源。
+  **结论：代码改完必须先重启加载新代码，再动管理页保存；直接改磁盘配置前先确认
+  运行进程已是新代码**，否则会被回写。16:05:49 重启后 `validate_config` 与磁盘幂等，
+  回写路径才根治。
+- 区分两种改动：**字段值**（`progress_as_content` / `silent_keepalive_sec` /
+  `dedupe_replay` / `auto_abort_stale` 等）走 `apply_config` 整池重建，管理页保存
+  即热重载；**代码结构**（`routes.py` / adapter 逻辑）必须重启加载；管理页 HTML
+  每次请求读盘，刷新即生效。
+- **运行基线（截至 12-15 16:27，易变项）**：`agent=build`、`variant=none`、
+  `timeout=600`、`long_task_timeout=86400`、`auto_abort_stale=true`、
+  `dedupe_replay=true`、`silent_keepalive_sec=240`、`progress_as_content=true`
+  （用户 15:13 显式打开并决定保持，代码默认仍是 false）。4 个 zhanlu 资源池条目
+  仍为停用态，故 `/v1/models` 当时只有 `auto-router`；`dsv4.1-flash@mobilework`
+  被模型可用性极小探测（上游 HTTP 503）临时过滤，会自动恢复，与命名改动无关。
+  账本总量 2058032745 / 30804160 全程未动。
+
+**六、排障速查：证据源与日志关键字**
+- **真实日志在 `%APPDATA%\llm-api-pool\logs\`**，不是项目内 `logs/`：项目里的
+  `recent_requests.json` 是旧文件，早期据此误判过「请求记录消失」。
+  主力证据：`pool.err.log`、`zhanlu_diag.jsonl`、`rc_trace.jsonl`、
+  `~/.local/share/zhanlu/zhanlu.db`（WAL 只读）、`X:\Temp\zhanlu_*.log`（探针）、
+  Trae `renderer.log`、TCP 端口/连接采样。
+- 关键字：`SSE disconnect`（客户端 TCP 真断）、`stale match chosen` / `stale skip`
+  （清理旧任务）、`duplicate match` / `duplicate skip`（去重，也是新代码加载标记）、
+  `zhanlu silent keepalive`（保活帧）、`REPLAY!!!`（探针复现重放）、
+  `配置热重载完成` / `通道已构建`（保存与重载）。
+- **探针原则**：只读探针不改链路，用「请求逐字相同 + 新 TCP 端口 + 新 sid +
+  renderer.log 空白」把云端重放与 UI 操作区分开；推翻「切会话 / 窗口焦点 /
+  思考当正文」等猜测靠的正是这组证据，而不是逐个试 UI。
+
+**七、协作纪律增量**（在 3.9.3「四」之上）
+重启、提交、推送各自单独授权；进度原文不打码；尽量不点托盘；
+不在被要求时以外罗列产出物；改动一律隔离在 `kind=="zhanlu"` 且 `stream=True`
+路径，每个修复补独立测试并跑全量脚本（当前 36 个）。
 
 ---
 
@@ -759,6 +1240,243 @@ Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe`
 重启服务 | 退出`。双击图标 = 打开管理面板。
 
 - **状态轮询**：3 秒探测端口 + `healthz`，切换绿/红/黄；`tray.log` 记录变更。
+  端口探测超时 1.5s（`PROBE_TIMEOUT`），`start/stop` 内部快速轮询仍是 0.4s。
+- **服务自愈双确认**：端口连续不通不再直接杀进程——先看 `healthz` 还正常就是
+  探测假阴性（记「自愈跳过」并清零计数）；进程还活着要连续 6 轮（约 18 秒）不通
+  且 healthz 也挂才重启，进程已死仍是 2 轮（约 6 秒）。2026-12-14 13:01 曾有
+  一次 0.4s 探测假阴性把活进程 PID 46572 误杀，改后由 `tests/test_tray_selfheal.py`
+  守住；真要排障看 `tray.log` 的「状态变更 / 自愈重启 / 自愈跳过」。
+- **zl.exe 进程回收**：`zl.exe serve` 由 zhanlu 适配器自起。`atexit` 在
+  `TerminateProcess` / `taskkill /F` 下不执行，历史上每次服务重启漏一个 zl.exe
+  （12-14 曾累积 18 个占 10.5GB）。根治：适配器给子进程建带
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object，服务进程结束（含被强杀、
+  崩溃）OS 自动回收；托盘 `stop()` 再用 `_child_pids()` 按父 PID 兜底清理，防
+  Job Object 因嵌套 job 限制分配失败。回归测试 `tests/test_zl_reap.py`。
+  2026-12-14 16:21 又发现**运行期泄漏**：401/403 与 `URLError` 分支只把
+  `_proc/_port/_auth` 置空、没有终止旧进程，Job Object 只兜底服务退出，所以
+  服务不重启就一直累积（实测 15:48/15:53/16:12 遗留 3 个）。新增
+  `_discard_server()`：先 `terminate()` + `wait(3)` + 必要时 `kill()` 真回收，
+  再清空引用；两个失败分支统一改走它。`tests/test_zl_reap.py` 增加静态与
+  FakeProc 运行时断言。注意此改动是 Python 代码，**需重启服务才生效**。
+  2026-12-15 17:10 又发现**热重载换池泄漏**（第三条路径）：`apply_config()`
+  整池重建，每次 `build_adapters()` 新建 `ZhanluAdapter`；旧实例被
+  `atexit.register(self._cleanup)` 强引用钉住，`__del__` 永不触发，`_cleanup`
+  只在进程退出时跑，旧实例名下懒启动的 `zl.exe` 因此活到服务重启（一次服务期
+  9 次热重载累积 6~7 个）。Job Object 的前提就是「进程结束才回收」，而热重载
+  不结束进程。修法：适配器加 `close()` = `_cleanup()` + `atexit.unregister`；
+  `_cleanup()` 末尾清空 `_proc/_port/_password/_auth` 保证幂等；`apply_config()`
+  在 `POOL.carry_over(old_pool)` 之后对旧池 adapters 逐个 `close()`。
+  `tests/test_zl_reap.py` 加静态、FakeProc 与弱引用回收断言（23 PASS）。
+- **瞬态超时不熔断**：2026-12-14 曾因 Trae 发「继续」把完整历史回放给池，命中
+  `deepseek-latest-flash` 后 Kilo `/session/{id}/message` 卡死，适配器旧
+  `timeout=600s` 干等 10 分钟后超时并触发通道熔断，冷却 300s 连累后续所有请求；
+  且 Trae 客户端先超时断开，服务端写不回导致 `recent_requests` 没记录，只能从
+  `chain_fail_trace.jsonl` 看到 attempt_fail。修复两点：①`UpstreamError` 加
+  `no_breaker` 标志，`pool._decide()` 对瞬态超时只切换通道、不计入熔断（一次偶发
+  卡死不再让整条通道冷却）；②zhanlu 默认与生效配置 `timeout` 600s → 90s，卡死时
+  快速失败。问题模型 `latest-flash` 已从模型池移除。
+  2026-12-14 16:39 又发现: auto-router 的 chain 里同一 zhanlu 通道挂了多个模型
+  候选, 瞬态超时 `should_switch=True` 后换下一个模型在**同一个卡死的 serve** 上
+  再等 90s, 三个模型串行合计 270s, Trae 客户端早已 Connection timeout。修复:
+  `routes.py` 维护 `transient_failed` 集合, no_breaker 时记下 cid, 循环开头同 cid
+  的后续候选直接 `transient_skip`(仅记 trace、不等待、不 break, 保留跨通道降级)。
+  回归测试 `tests/test_retry_skip.py`。回归测试
+  `tests/test_transient_no_breaker.py`（11 项）。注意：这类瞬态超时是客户端先断开，
+  排障要看 `chain_fail_trace.jsonl`，`recent_requests.json` 里没有是正常的。
+- **Kilo 续接指令卡死**：承上，深挖发现真正的卡死触发器不是某个模型，而是
+  **Kilo 的 build agent 在新建空 session 里遇到孤立的续接指令**（"继续"/"重试"/
+  "continue"/"请重新执行一次" 等无实质内容的续接词）会陷入等待循环、永不返回。
+  适配器每次请求都新建空 session，Trae 的「继续 / 重试」按钮正发这类短指令，
+  于是 100% 卡到超时（二分实测：单独发"继续"必卡，"只回复OK"必正常；build/ask
+  都卡、plan 不支持；带具体任务的"继续翻译：xxx"不卡）。修复：`_messages_to_parts`
+  在 system 合并**前**判定末条 user 是否为「续接词 + 无实质内容」，命中则补一段
+  `[请求说明]` 前缀（明确上下文已在消息内、不要找历史会话），Kilo 随即 2-7 秒
+  正常返回并提示"无可延续内容"。正则 `_FOLLOWUP_RE` 只匹配续接空指令，带具体
+  宾语的正常请求不误伤；标志在合并前记录，避免 system 拼接后匹配不到。回归
+  `tests/test_zhanlu_followup.py`（27 项，含误伤检查 + system 合并场景）。
+  注意：加前缀后模型会答"没有上文内容"——Trae 只发"继续"两字不带历史，池无法
+  凭空恢复上文，这是合理降级（不再报错卡死），要真正续接需 Trae 侧带完整历史。
+- **Trae「重试」卡 90s 的真凶 = 残缺的超长历史结构（非续接词、非 build agent）**：
+  加结构诊断日志 `logs/zhanlu_diag.jsonl`（只记消息条数/角色/字符数/末条前 120 字，
+  不记正文）抓到真实请求：**95 条完整编码会话历史**（system 15k + 首 user 38k +
+  几十组 assistant(tool_calls)/tool + 末 system-reminder，共 5.7 万字符），
+  `followup=False`——根本不是续接短指令。曾误判为 `agent=build` 执行工具，改 ask 后
+  老板实测点重试**仍卡 90s**（诊断日志 `agent=ask` 是运行时事实），假设被证伪；
+  三个模型同样卡，与模型无关。真正的分水岭来自受控对照：完整 95 条（大量空
+  assistant 壳 `[]` + tool 轮次被转换器丢弃导致语义断裂）→卡死；**仅留 3 条但字符
+  数相近 → 正常**。根因是 `_messages_to_parts` 把 tool_calls 空壳转成几十个空 text
+  part、又丢掉全部 tool 结果，Kilo 独立 chat 接口吃不下这种残缺超长历史。
+  修复：转换器过滤空 assistant 壳（`""`/`[]`/`{}`）+ 历史轮数上限 `_MAX_HISTORY_TURNS=16`
+  （保留首条带 system + 最近 15 轮），95 条 → 13 个有效 part。端到端实调（还原真实
+  形态、新适配器实例）：glm-5.3-flash 12s、v4.1-flash 6.2s 均正常返回，不再卡 90s。
+  **agent 最终定为 ask（build 实测仍卡）**：曾以为真凶只是历史结构，把 agent 恢复
+  build，结果老板提交「继续」后 16:05/16:07/16:08 连续三次 90s 超时——诊断日志
+  显示这几次 `n_msg=97`、`n_part=15`（历史修复已生效）、`agent=build`、末条带
+  `<system-reminder> Default cwd: x:\\20261130\\...</system-reminder>`。结论：build
+  agent 会把这类 system-reminder + 真实编码 cwd 当成执行工具/命令的指令而卡死，
+  与历史是否残缺无关；ask 不执行工具，对同样的真实请求稳定秒回（老板 15:51 确认
+  正常回应）。模型回话「Ask 模式无法执行写操作」是能力边界的诚实告知，属预期；
+  要真正让 Kilo 执行工具得走 Kilo 原生 IDE 会话，不经本纯文本代理。默认值/生效
+  配置/`config.example.json` 全部定 `agent=ask`。诊断日志 `zhanlu_diag.jsonl` 保留。
+- **build 卡死真因 = serve 无人批准工具权限（推翻上一条的 ask 结论）**：2026-12-14 17:20
+  研究客户端发现 `zl` CLI 有 `acp` / `run --auto` / `serve --settings` 等未用命令。三组
+  对照实验（同一模型 `moma/deepseek-v4.1-flash`，同一条带 `<system-reminder> Default
+  cwd` 的请求）：`zl run --auto --agent build` 5s 返回；`zl serve --settings
+  '{"permission":{"*":"allow"}}'` + build 6.8s / 7.2s 返回；原适配器 serve（无自动批准）
+  卡满 90s。结论：build 请求工具权限时 serve 没有 UI 可批准，一直等待至超时——ask 之所以
+  稳定是因为它不触发工具审批，不是"没有工具环境"。一度用 `--settings AUTO_APPROVE_SETTINGS`
+  修复并经短请求（不触发工具）验证"6.8s 正常"，**但这个结论随后被推翻，见下一条**。
+- **build write 工具全挂 = --settings 授权无效，必须用 ZL_PERMISSION（再次推翻上一条的
+  --settings 方案）**：2026-12-14 18:xx，Trae 真实请求又超时。查 Kilo 会话库
+  `~/.local/share/zhanlu/zhanlu.db`：18:33:22 那次 180 条历史请求在 Kilo 侧跑了 6 轮
+  bash/read 工具都成功，最后卡在一个 `write`（写 `k13.vbs`），`state.status=running`
+  再不动；统计全库 **44 次 write + 1 次 edit 无一完成**，而 bash/read 大量 completed。
+  根因：从 zl.exe 打包代码提取到 ①write/edit/patch 统一映射到 `permission.edit`，
+  ②`ZL_PERMISSION` 环境变量才是合并优先级最高的 permission 覆盖层；用户
+  `~/.zhanlu/zhanlu.json` 只配了 bash 规则，而 `--settings '{"permission":{"*":"allow"}}'`
+  的 `*` 没有放行 edit，且用户配置优先级高于 settings，故 write 永远等授权。
+  对照实验：同一条"创建文件写 HELLO"请求——serve + --settings 卡死 50s 超时、文件没落盘；
+  `zl run --auto` 7.7s 成功；serve + `ZL_PERMISSION='{"edit":"allow"}'` 3.6~7s 成功落盘。
+  修复：`_start_server()` 删掉 `--settings`，改为注入环境变量
+  `ZL_PERMISSION='{"edit":"allow","bash":"allow","*":"allow"}'`（常量
+  `AUTO_APPROVE_PERMISSION`）。回归测试 `tests/test_zhanlu_write_permission.py` +
+  `test_zl_reap.py` 静态检查。局限不变：Kilo 在自己环境执行工具，Trae 只拿最终文本；
+  全部批准（含写文件/执行命令）有破坏性操作风险。
+- **长任务 4028 = Trae 客户端读超时先断，中转 timeout=600 根本没用上；加 SSE 心跳
+  保活（仅 zhanlu）**：2026-12-14 19:07 Zap 重试 180 条历史请求，Kilo 侧
+  `~/.local/share/zhanlu/zhanlu.db` 显示一路正常执行 20+ bash 工具到 3m44s、全
+  `completed`，但池子失败链无 19:07 记录、recent_requests 无失败——中转 timeout
+  已从 90 调到 600 根本没触发。判定：Trae 客户端约 90s 读超时先断开报 4028，
+  转调到 600 无效（谁先超时谁说了算）。修 write 权限 bug 前是上游卡死，修好后
+  变成"上游正常但慢"，暴露出第二个问题。修复：`app/routes.py` 新增
+  `_zhanlu_stream_with_heartbeat()`，仅 `stream=True 且 adapter.kind=="zhanlu"` 时
+  进入：chat 丢后台 asyncio task，等待期间每 `ZHANLU_HEARTBEAT_INTERVAL=15s` 发一帧
+  `ZHANLU_HEARTBEAT_FRAME=b": ping\n\n"`——SSE 注释帧，OpenAI 客户端忽略、不进
+  对话历史、不计 token，socket 有字节即重置 Trae 读超时。其他通道（mobilework /
+  official）仍走原 `run_in_threadpool(adapter.chat)` 路径，一行未改。
+  **局限**：流一旦 begin 无法再降级换通道，chat 失败在流内发 error 帧 + [DONE]；
+  chat_task 在 finally 里 cancel 防泄漏（Kilo 侧可能仍继续跑，属既有"断开≠停止"）。
+  若 Trae 是墙钟总时长超时（非读超时）则心跳无效，需实测确认。回归测试
+  `tests/test_zhanlu_heartbeat.py` 16 项（静态 6 + 异步集成 10）。
+  **实测生效**：19:31 一条 Trae `auto-router`→zhanlu 长任务 latency=110.26s（超过
+  90s 门槛）仍 `ok:true`、token 正常入账；chain_fail_trace 停在重启前、无新增。
+- **zhanlu 思考过程（reasoning_content）映射：POST 只回最后一条 message，必须走 GET 拿
+  完整历史**：2026-12-14。心跳修好后用户反馈"没思考过程"。证据链：`rc_trace` 里
+  zhanlu 通道 28 条全 `rc_len=0`（心跳上线前后皆然），而 deepseek-api/strata/minimax
+  通道 `rc_len>0` 数千条——排除心跳回归，是 zhanlu 适配器从未产出 reasoning。
+  从 `~/.local/share/zhanlu/zhanlu.db` part 表抓到真实结构：assistant 轮次有独立
+  `{"type":"reasoning","text":"..."," time":{...}}`，全库 1268 段、近 100 万字。
+  关键坑（第二层根因）：独立 serve 探测确认 `POST /session/{sid}/message` **只返回最后
+  一条 message**（多轮 agent 任务中间每轮的 reasoning 都不在），而
+  `GET /session/{sid}/message` 返回完整消息 list（user + 每个 assistant 轮的
+  reasoning/tool/text）——实测同一会话 POST 只有 `text(4)`，GET 有 2 段 reasoning。
+  修复 `app/adapters/zhanlu.py`：`_extract_reasoning()` 兼容 dict/list；新增
+  `_fetch_reasoning()` 走 GET 汇总全部轮次 reasoning，失败优雅降级为空；`_sse_chunks()`
+  先把 reasoning 切成 `delta.reasoning_content` 分片再发正文（字段格式与 web/official
+  通道一致，Trae/Cherry 认这个）；非流式 message 也带 reasoning_content。正文与
+  token 口径不变（step-finish 的 reasoning token 不并入 completion）。
+  回归 `tests/test_zhanlu_reasoning.py` 21 项（多轮汇总/GET降级/stream顺序/token口径）。
+- **长任务实时进度还原（思考+执行）：轮询 zhanlu.db**：2026-12-14。心跳解决了
+  4028 但任务期间 Trae 全程静默（Kilo 一次性返回，无中间字节）。实测 zl.exe 会话库
+  `~/.local/share/zhanlu/zhanlu.db` part 表**边执行边写**：reasoning 每 1~3s 一条，
+  tool 每轮 step-start→reasoning→tool→step-finish。WAL 模式只读查询不阻塞写入，
+  按 session_id 精确隔离（HTTP sid 与 part.session_id 同一格式，已验证），100 次增量
+  查询平均 0.21ms。新增 `app/zhanlu_progress.py::ZhanluProgress`：只读(query_only)按 sid
+  增量读 part，双游标 `time_created`+`time_updated`（tool 是单行更新，status 从
+  running→completed 就地改、time_updated 变大，只看 created 会漏完成态），callID+status
+  去重；reasoning 原文、tool 的 running/completed/error 转成 `[执行]/[完成]/[失败]` 文本
+  （含 bash command / write filePath / output 摘要，按用户要求**不脱敏**，输出截断防刷屏）。
+  `chat()` 加 `on_session(sid)` 回调（默认 None，不影响其他调用方）把 sid 传给心跳循环；
+  `_zhanlu_stream_with_heartbeat()` 每轮心跳前 poll 新进度转 `delta.reasoning_content`
+  帧推送，任务完成后最终 poll 补齐；若实时推过 reasoning 则跳过结果里重复的 reasoning
+  帧（仍收集统计）。失败全程优雅降级为空、绝不影响主链路，finally 关闭只读连接。
+  仅 zhanlu+stream 生效，其他通道不动。回归 `tests/test_zhanlu_progress.py` 12 项 +
+  heartbeat 16 项。注意：这些进度文本走 reasoning_content 通道，会计入对话历史（与
+  Trae 思考框渲染口径一致），但 token 统计口径不变（仍取 step-finish 的 input/output）。
+  **去重 bug**：首版在转发结果 chunk 时 `yield chunk` 写在循环外、跳过只作用于内层解析，
+  导致实时进度推过 reasoning 后结果里的 24 字分片仍重复出现（实测 rc[4][5] 重复 rc[2]）。
+  抽成纯函数 `_zhanlu_filter_chunks(result, drop_reasoning, ...)` 逐帧重组：drop 时剔除
+  reasoning 帧、保留 content/usage/[DONE]/注释帧，半帧留 buf 跨 chunk 拼接，统计照常累计。
+  回归 `tests/test_zhanlu_filter.py` 12 项。实测（20:21 重启后）多轮工具任务 reasoning
+  帧 5 条全为实时进度、无重复分片，正文完整、DONE 正常。
+- **Trae 思考始终只显示一行的真因 = 帧 id 不一致（2026-12-14）**：内容侧全试过
+  （清 ANSI、`\r`→`\n`、恢复换行、双换行、切 24 字小片、伪装推理模型名
+  `deepseek-reasoner`）Trae 仍压成一行。抓包发现 `_progress_frame()` 每条进度帧
+  **现生成随机 id**（`uuid.uuid4()`），而结果帧各有自己的 id；Trae 按 id 分组渲染
+  思考块，id 不同即被当成不同消息互相覆盖 → 永远只看到最后一片。
+  **修复**：`_zhanlu_stream_with_heartbeat()` 入口生成一次 `stream_id`，进度帧复用它，
+  `_zhanlu_filter_chunks(..., stream_id=...)` 把结果帧 id 也统一改写——整条流一个 id。
+  仅 zhanlu 流式路径，其他通道不动。回归 `test_zhanlu_filter.py` F7 4 项（24 PASS），
+  全量 33 脚本通过。实测（21:25 重启后）72 帧唯一 id=1，但 Trae 仍压成一行 →
+  确认是 Trae 对 `auto-router`（非推理模型）把 reasoning_content 固定渲染成单行状态提示。
+- **进度追加 content 通道 + 回传剥离（2026-12-14）**：Trae 把 reasoning_content 压成
+  一行，正文区才按 Markdown 多行渲染。故进度**同时发两路**：reasoning_content（保留原样）
+  + `delta.content`（多行显示，`ZHANLU_PROGRESS_AS_CONTENT` 开关，False 即回退）。
+  content 进度用 `<!--zl-progress-->...<!--/zl-progress-->` 包裹；**关键**：Trae 会把
+  进度当助手正文回传历史，`ZhanluAdapter._messages_to_parts()` 对 assistant 先
+  `_strip_progress()` 剥离标记段——否则上万字进度挤掉真实指令（历史仅留 16 轮）、
+  让 Kilo 误以为上轮输出一堆执行日志，污染后续推理（很可能就是"模型循环"诱因）。
+  证据：`zhanlu_diag` lens 显示真实 assistant 正文仅 184~476 字，而进度可达上万字。
+  仅 zhanlu 流式路径，其他通道不动。回归 `test_zhanlu_adapter.py` 32 项 +
+  `test_zhanlu_progress_slice.py` 15 项；全量 33 脚本通过。
+- **进度渲染格式混乱修复（2026-12-14）**：用户反馈正文区"代码和文字混在一起"。
+  根因两条：① tool output 是 grep 原始行（`- **粗体**`、`` ` ``、`>`），被当 Markdown
+  正文渲染；② Windows 命令输出是 GBK，按 latin-1 解成 `²»ÊÇ` 乱码。
+  **修法**（仅 `zhanlu_progress.py`）：`_tool_text` 把 command/output/err 包进
+  ` ```text ` 代码块（与说明文字视觉分离、不被 Markdown 解析）；`_clip` 加
+  `_fix_mojibake()`（逐行：无真 CJK 且 >=3 个 latin-1 字符 → latin-1→gbk，含真中文
+  跳过防误伤）+ 去 PowerShell `#< CLIXML…</Objs>` 噪声；`routes._slice_progress`
+  保护代码块：块内保持单换行（否则 `\n\n` 在代码块里变空行），块外仍硬换行。
+  不打码（IP/路径/命令原文保留），只清编码与包裹。回归 `test_zhanlu_progress.py`
+  22 项（P11 乱码/代码块/CLIXML）+ `test_zhanlu_progress_slice.py` 19 项；全量 33 通过。
+- **进度正文去切片、整段一帧（2026-12-14）**：用户确认正文多行显示已正常后，
+  问"都当正文了还需要 24 字切割吗"。结论：切片本来是给 `reasoning_content` 用的
+  （连续小 delta 才被 Trae 渲染成可展开多行思考块，单个大 delta 压成一行），
+  进度正文走 `delta.content` 后 Trae 按 Markdown 把连续 delta 拼接统一渲染，
+  切片无收益、只徒增 SSE 帧数。改法（仅 zhanlu 流式路径）：`routes._slice_progress`
+  → `_format_progress`，只保留换行规范化（块外单换行→`\n\n` 硬换行、```text 块内
+  保持单换行），返回整段字符串；`_emit_progress` 里 content 直接一帧发完
+  （首尾防污染标记仍各发一次）。reasoning 双路、心跳、Kilo 上下文剥离均不变。
+  回归 `test_zhanlu_progress_slice.py` 改为 20 项（F1 整段不切片/F7 双路与标记/
+  F8 代码块保护）；全量 33 脚本通过。未重启（等方便时加载）。
+- **进度正文格式混乱根因修复：标记帧加换行隔离（2026-12-14）**：用户实测正文区
+  "代码和文字混在一起"、标记裸露、段落黏行（"…让我并行执行。 [执行] bash…"）。
+  用真实 part 数据复现程序实际发出的正文，定位两处确凿 bug（非渲染器问题）：
+  ① `_format_progress` 输出以代码块闭合围栏 ``` 结尾，紧接着发 `<!--/zl-progress-->`
+  标记帧，两者间无换行——CommonMark 要求闭合围栏独占行，否则代码块不闭合，
+  后续标记/`[完成]`/下一段 ```text 全被吞进代码块；② 段末文字紧贴标记，相邻
+  两段黏成一行。**修法**（仅 zhanlu 流式 content 路径）：新增
+  `PROGRESS_FRAME_PREFIX="\n<!--zl-progress-->\n\n"`、
+  `PROGRESS_FRAME_SUFFIX="\n\n<!--/zl-progress-->\n"`，`_emit_progress` 改发这两个
+  常量包裹正文，围栏与 HTML 注释各自独占行。验证：真实会话拼接后闭合围栏黏行 0、
+  标记裸露 0。reasoning 通道、防污染标记常量、剥离逻辑不变。回归
+  `test_zhanlu_progress_slice.py` 增至 25 项（F9 围栏独占行/标记独占行/段落分隔）；
+  全量 33 脚本通过。未重启（等方便时加载）。
+- **嵌套代码块围栏修复（2026-12-14）**：用户反馈"开头不错、后又出问题"，贴出的
+  22:40 段实为 22:39 重启前的旧流（该段进程列表只有 60172、无 66736，证据确凿）；
+  用新代码对当前 session 复现，标记黏行 0、` ```text ` 围栏黏行 0，代码层面干净。
+  但复现中发现真实缺陷：`zhanlu_progress.block()` 固定用 3 反引号包工具输出，
+  而输出内容常自带 ` ```mermaid ... ``` `（如读取 progress.md 的拓扑图），
+  内层短围栏把外层提前闭合，`_format_progress` 于是把 mermaid 块内单换行改成
+  ` \n\n `，破坏图语法。**修法**：① `block()` 围栏长度自适应——取 `max(3, 内容中
+  最长反引号串+1)`，保证外层比内层长；② `_format_progress` 正则改用
+  `^(`{3,})...^\2` 行首锚点+反向引用，只按同长度成对围栏切块，块内原样、块外
+  硬换行，也避免误判 reasoning 行间反引号。端到端验证：真实 session 的 mermaid
+  块内双换行 0、标记黏行 0。回归 `test_zhanlu_progress_slice.py` 30 项
+  （F10 嵌套围栏）+ `test_zhanlu_progress.py` 22 项；全量 33 脚本通过。未重启。
+- **客户端断开自动 abort（2026-12-14）**：调研 zl.exe（Nuitka 打包）内嵌 SDK，
+  确认暴露 `POST /session/{id}/abort`（Kilo/opencode 标准端点，另有
+  `/session/{sessionID}/abort`）。此前 Trae 强制终止对话后，`gen()` 的 finally 只
+  做 `chat_task.cancel()`——那仅取消 asyncio 包装，线程池里的 `adapter.chat` 仍在
+  等 zl.exe，Kilo 已下发的命令继续跑；重试新建 session → 新旧命令并行。
+  **修法**：① `ZhanluAdapter.abort_session(sid)` 复用当前 serve 的 base/auth，
+  独立 5s 短超时（主链路 600s，不能在 finally 同步阻塞事件循环），异常全吞、
+  不 discard serve；② `_zhanlu_stream_with_heartbeat` 的 `_on_session` 把 sid
+  存入 `session_id[0]`，finally 里当 `chat_task` 未完成（客户端提前断开）时先
+  cancel 再 `adapter.abort_session(sid)`，正常完成不 abort。用 `hasattr` 防御
+  兼容性。实测（独立 session）三个活动会话 abort 均返回 200/true。新增
+  `test_zhanlu_abort.py` 15 项（A 端点/空 sid/异常吞掉、R 断开调 abort/完成不调/
+  静态位置）；全量 34 脚本通过。未重启。
 - **explorer 自愈**：托盘图标是注册到 explorer 进程的通知（`Shell_NotifyIcon`），
   explorer 一旦重启（崩溃/手动重启/装驱动），图标会消失但托盘进程仍活着——
   刷新循环每 3 秒用 Toolhelp32 快照比对 `explorer.exe` PID，检测到变化即重新
@@ -823,6 +1541,9 @@ C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/
 - **配置被误改坏**：`config.json.bak` 是最近一次保存前的备份（与当前配置同目录，默认在用户配置目录），可手动恢复。
 - **服务起不来**：查 `logs/pool.err.log`（托盘/start.bat 的应用日志与启动异常）。
   访问日志默认关闭，旧的 `logs/pool.log` 不再增长，排查请求请查管理页「请求历史」。
+- **Zhanlu 通道异常**（超时、停止后继续、长任务自动重发、进度不显示等）：先看
+  `3.9.11` 的索引表与「排障速查」，按现象定位到 3.9.2~3.9.10 的具体小节；
+  证据源统一在 `%APPDATA%\llm-api-pool\logs\`，不要看项目内的旧 `logs/`。
 
 ---
 

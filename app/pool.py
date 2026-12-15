@@ -293,6 +293,10 @@ class ChannelPool:
     @staticmethod
     def _decide(exc: UpstreamError):
         """根据错误分类决定是否切换/熔断。返回 (switch, breaker)。"""
+        # 瞬态故障（上游超时等）：仍切换到下一通道，但不计入熔断，
+        # 避免一次偶发卡死让整条通道冷却、连累后续所有请求。
+        if getattr(exc, "no_breaker", False):
+            return True, False
         if exc.kind in (UPSTREAM_UNAVAILABLE, RISK_COOLDOWN):
             return True, True
         if exc.kind == UPSTREAM_REJECTED:

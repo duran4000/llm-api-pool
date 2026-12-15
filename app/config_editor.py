@@ -19,7 +19,9 @@ from pathlib import Path
 CHANNEL_KINDS = ("web", "official", "mobilework", "zhanlu")
 # 内置通道：允许改名（id / name），但不允许删除或更换类型。
 # 按 kind 判定而非固定 id，改名后保护依然生效。
-PROTECTED_KINDS = ("web", "mobilework")
+# 2026-12-15 加入 zhanlu：与 mobilework 同属本地 CLI 内置接入，删掉后
+# 管理页无法重建（zl_path/agent/variant 等专属字段没有新增通道入口）。
+PROTECTED_KINDS = ("web", "mobilework", "zhanlu")
 KIND_LABEL = {"web": "DeepSeek 网页桥接", "official": "官方 API",
               "mobilework": "MobileWork 本地代理", "zhanlu": "Zhanlu 本地 CLI"}
 # 资源池模型能力。text 是所有 chat 模型的基础能力，其余靠实测或显式配置。
@@ -38,7 +40,7 @@ from quiet_gate import normalize_config as normalize_quiet  # noqa: E402
 _MASK_CHAR = "…"
 
 # 每类通道的默认超时（秒）
-_DEFAULT_TIMEOUT = {"web": 180.0, "official": 120.0, "mobilework": 600.0, "zhanlu": 600.0}
+_DEFAULT_TIMEOUT = {"web": 180.0, "official": 120.0, "mobilework": 600.0, "zhanlu": 90.0}
 
 
 def _coerce_int(value, default, name, errors, minimum=None):
@@ -186,8 +188,26 @@ def _validate_channel(ch, errors, warnings, old_cfg=None):
     elif kind == "zhanlu":
         if not ch.get("zl_path"):
             item["zl_path"] = ""
-        if not ch.get("name_prefix"):
-            item["name_prefix"] = "zhanlu-"
+        # 旧版「模型名前缀」字段已废弃，保存时顺手清掉残留，避免死灰复燃。
+        item.pop("name_prefix", None)
+        # POST /session/{id}/message 是长轮询，不能用普通 timeout 判失败。
+        item["long_task_timeout"] = _coerce_float(
+            ch.get("long_task_timeout"), 86400.0,
+            "%s.long_task_timeout" % name, errors, minimum=1)
+        # 「停止后继续」时自动清理同一对话的旧后台任务（严格前缀匹配、唯一候选
+        # 才 abort，绝不误杀其他对话）。默认开；关掉则恢复纯被动等 TCP 断开。
+        item["auto_abort_stale"] = _coerce_bool(ch.get("auto_abort_stale", True))
+        # Trae 云端会原样重放静默 round（实测 ~300s 一档）。默认开：逐字相同的
+        # 请求且已有足够年长的唯一活跃会话时，只拒绝这次重放、不建新任务。
+        item["dedupe_replay"] = _coerce_bool(ch.get("dedupe_replay", True))
+        # 静默期推有效 data: 帧的间隔（秒），远小于 300s 看门狗；0 关闭。
+        item["silent_keepalive_sec"] = _coerce_float(
+            ch.get("silent_keepalive_sec"), 60.0,
+            "%s.silent_keepalive_sec" % name, errors, minimum=0)
+        # 进度双通道：Trae 已能把 reasoning_content 渲染成可折叠思考块，默认关，
+        # 避免同一段进度在正文重复出现；需要旧的多行正文显示时切回 true。
+        item["progress_as_content"] = _coerce_bool(
+            ch.get("progress_as_content", False), default=False)
     return item
 
 
@@ -479,7 +499,7 @@ def _validate_admin_auth(raw, old=None):
 def validate_config(raw, old_cfg=None) -> tuple:
     """校验并规范化配置。返回 (config, errors, warnings)。errors 非空则拒绝保存。
 
-    old_cfg 传入时启用内置通道保护：web / mobilework 可改名，不可删除或改类型。
+    old_cfg 传入时启用内置通道保护：web / mobilework / zhanlu 可改名，不可删除或改类型。
     """
     errors, warnings = [], []
     if not isinstance(raw, dict):
@@ -614,7 +634,7 @@ def merge_secrets(new_cfg, old_cfg) -> dict:
     if new_keys and all(_is_empty_or_masked(k) for k in new_keys) and old_keys:
         new_cfg["keys"] = list(old_keys)
     old_by_id = {c.get("id"): c for c in (old_cfg.get("channels") or [])}
-    # 内置通道改名后按 kind 兜底：web / mobilework 的账号密钥不因改名而丢失
+    # 内置通道改名后按 kind 兜底：web / mobilework / zhanlu 的密钥不因改名而丢失
     claimed = set()
     for ch in new_cfg.get("channels", []):
         cid = ch.get("id")

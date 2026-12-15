@@ -72,6 +72,8 @@
   label { display:block; font-weight:500; margin-bottom:6px; font-size:13px; }
   .field { margin-bottom:14px; }
   .field .hint { color:var(--muted); font-size:12px; margin-top:4px; }
+  .field.switch { flex-wrap:wrap; }
+  .field.switch .hint { flex:0 0 100%; margin-top:2px; }
   .fields-2 { display:grid; grid-template-columns:1fr 1fr; gap:0 16px; }
   .fields-3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:0 16px; }
   input[type=text], input[type=password], input[type=number], select {
@@ -204,7 +206,7 @@
         <button class="btn-ghost" onclick="postAct('/admin/api/guard/clear','已解除所有 web 供应商风控标记')">解除 web 风控</button>
         <button class="btn-ghost" onclick="postAct('/admin/api/breaker/reset','已复位所有熔断器')">复位熔断器</button>
         <button class="btn-ghost" onclick="postAct('/admin/api/affinity/clear','已清空会话亲和')">清空会话亲和</button>
-        <button class="btn-ghost" onclick="resetAllStats()" title="只重置性能统计；token 统计永不重置">重置性能统计</button>
+        <button class="btn-ghost" onclick="resetAllStats()" title="只重置性能统计；token 统计与请求历史永不重置">重置性能统计</button>
         <button class="btn-ghost" onclick="runHealthCheck()">立即检测供应商</button>
       </div>
       <span style="color:var(--muted);font-size:12px" id="lastUpdated"></span>
@@ -764,21 +766,42 @@
           <div class="field">
             <label>zl.exe 路径</label>
             <input type="text" id="in-zl-path" placeholder="X:/opengpt/Zhanlu/.../bin/zl.exe">
-          </div>
-          <div class="field">
-            <label>模型名前缀</label>
-            <input type="text" id="in-zl-prefix" placeholder="zhanlu-">
+            <div class="hint">留空自动探测常用安装路径；zl serve 复用已登录态，无需 GUI 常开。</div>
           </div>
           <div class="field">
             <label>agent</label>
             <input type="text" id="in-zl-agent" placeholder="build">
+            <div class="hint">Kilo agent：build 可自动执行工具，ask 只答不执行。</div>
           </div>
           <div class="field">
             <label>variant</label>
             <input type="text" id="in-zl-variant" placeholder="none">
+            <div class="hint">模型变体档位；none = 不启用变体，用模型默认参数。</div>
+          </div>
+          <div class="field">
+            <label>长任务等待(秒)</label>
+            <input type="number" id="in-zl-long-timeout" min="1" step="1" placeholder="86400">
+            <div class="hint">只管 POST /session/{id}/message，默认 86400s；普通「超时」仅管建连/短请求。</div>
+          </div>
+          <div class="field">
+            <label>静默保活间隔(秒)</label>
+            <input type="number" id="in-zl-silent-keepalive" min="0" step="1" placeholder="60">
+            <div class="hint">静默每 N 秒补一帧有效 data:，避开 Trae 云端约 300s 看门狗；0 关闭。</div>
+          </div>
+          <div class="field switch">
+            <input type="checkbox" id="in-zl-auto-abort" checked> 停止后继续时清理旧任务
+            <div class="hint">按历史指纹严格匹配，唯一候选才 abort，不误杀其他对话。</div>
+          </div>
+          <div class="field switch">
+            <input type="checkbox" id="in-zl-dedupe-replay" checked> 拦截逐字相同的重放请求
+            <div class="hint">保活的兜底：指纹完全相同且已有一个年长会话时返回空终态，不新建也不终止任务。建议两者同开。</div>
+          </div>
+          <div class="field switch">
+            <input type="checkbox" id="in-zl-progress-as-content"> 进度同时在正文显示
+            <div class="hint">默认关：进度只走 reasoning_content（Trae 可折叠）。打开后正文重复一份，标记文本回传时会被剥离。</div>
           </div>
         </div>
-        <div class="hint">通过 zl serve 转发，复用 Zhanlu 已登录态。默认 5 个模型（deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 / glm-5.3-flash / qwen3.6-35b-a3b），以 zhanlu- 前缀暴露。zl.exe 留空则自动探测常见安装路径。</div>
+        <div class="hint">通过 zl serve 转发，复用已登录态。默认 5 个模型（deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 / glm-5.3-flash / qwen3.6-35b-a3b），由资源池以 模型名@zhanlu 暴露；模型表沿用已保存配置。</div>
       </div>
 
       <div class="btn-row">
@@ -796,8 +819,8 @@
       <p class="hint" style="margin-bottom:12px">
         池内模型从上到下即对外展示顺序；模型身份 = 模型名 + 供应商，同一模型名由不同供应商提供时视为各自独立的模型（ID 形如 模型名@供应商）。
         池内模型才对外提供服务；未在池中登记的模型不可用。
-        供应商右侧的「文本 / 图形 / 音频 / 视频」小标签是实测能力：首次加入资源池时探测一次，「重测能力」才重发；探测后立即写入配置，刷新不丢。「立即检测模型」不会发能力请求。
-        「测上下文」给上游发一个极小请求 + 超大 max_tokens，用上游 preflight 报错里的真实窗口值实测（MobileWork 已验证）；读不到就标「未测出」，不会拿手写值冒充。实测值写回配置，并优先用于 /v1/models 对外上报。
+        供应商右侧的「文本 / 图形 / 音频 / 视频」小标签是实测能力：首次加入资源池时探测一次，「重测能力」才重发；探测后立即写入配置，刷新不丢。zhanlu 直接采信 zl /provider 官方输入模态，不发极小请求。「立即检测模型」不会发能力请求。
+        「测上下文」给上游发一个极小请求 + 超大 max_tokens，用上游 preflight 报错里的真实窗口值实测（MobileWork 已验证）；zhanlu 改读 zl /provider 的官方 limit.context，标「官方 N」。清单预填值标「清单值 · 未实测」，读不到标「未测出」，不拿手写值冒充实测。结果写回配置，并优先用于 /v1/models 对外上报。
         auto-router 收到带图、音、视频的请求时会跳过缺少该能力的模型。web 通道有风控，只标文本。
         排序只改列表顺序，点「保存全部配置」后才生效；手动拖动 / ▲▼ 会切回手动顺序。
         「动态调整（运行时）」不改配置：顺序由最近 30 分钟健康度 / 耗时算出，同时用于真实选路；须在基础设置里开启动态排序。
@@ -877,7 +900,7 @@ let modelPoolDraft = null;   // 资源池草稿：[{id, providers:[cid], enabled
 let providerRuntime = {};    // 供应商实时状态：{cid: {state, detail, enabled, reachable}}
 let autoRouterDraft = null;  // 虚拟 auto 模型草稿
 let probeResults = [];       // 最近一次模型检测结果
-const PROTECTED_KINDS = ["web", "mobilework"];  // 可改名，不可删除/改类型
+const PROTECTED_KINDS = ["web", "mobilework", "zhanlu"];  // 可改名，不可删除/改类型
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g,
@@ -1035,6 +1058,44 @@ let _callerColorMap = {};
 function callerColor(name) {
   return _callerColorMap[String(name || "-")] || {bg:"#f1f5f9", fg:"#475569"};
 }
+
+// 供应商配色：所有含供应商的列表共用一张表，同一 cid 在所有页面同色。
+// 按 cid 排序后依次分配，保证同一批数据里不同供应商颜色必然不同（哈希取模会撞色）。
+// 前 8 色避开 badge.ok/warn/err 的绿黄红，免得身份色与状态色混淆。
+const _PROVIDER_COLORS = [
+  {bg:"#dbeafe", fg:"#1d4ed8"}, {bg:"#ede9fe", fg:"#6d28d9"},
+  {bg:"#cffafe", fg:"#0e7490"}, {bg:"#fce7f3", fg:"#be185d"},
+  {bg:"#ffedd5", fg:"#c2410c"}, {bg:"#e0e7ff", fg:"#4338ca"},
+  {bg:"#ccfbf1", fg:"#0f766e"}, {bg:"#fae8ff", fg:"#a21caf"},
+  {bg:"#e2e8f0", fg:"#334155"}, {bg:"#fef9c3", fg:"#854d0e"},
+  {bg:"#dcfce7", fg:"#15803d"}, {bg:"#fee2e2", fg:"#b91c1c"},
+];
+let _providerColorMap = {};
+function ensureProviderColors(ids) {
+  const known = Object.keys(_providerColorMap);
+  const fresh = [...new Set((ids || []).map(x => String(x || "")))].filter(
+    x => x && !(x in _providerColorMap));
+  if (!fresh.length) return;
+  const all = [...new Set([...known, ...fresh])].sort();
+  _providerColorMap = {};
+  all.forEach((id, i) => { _providerColorMap[id] = _PROVIDER_COLORS[i % _PROVIDER_COLORS.length]; });
+}
+function providerColorMap() { return _providerColorMap; }
+function providerColor(cid) {
+  return _providerColorMap[String(cid || "")] || {bg:"#f1f5f9", fg:"#475569"};
+}
+// 统一的供应商标签：底色/字色表示「是谁」，附加文字可带自己的状态色。
+function providerBadge(cid, extra, title, cls) {
+  const c = providerColor(cid);
+  return `<span class="badge${cls ? " " + cls : ""}" style="background:${c.bg};color:${c.fg}`
+    + (title ? `;cursor:help" title="${esc(title)}` : "") + `">${esc(cid)}${extra || ""}</span>`;
+}
+// chip 里的状态小字用状态色，与 chip 的供应商底色互不干扰。
+const _PROVIDER_STATE_FG = {
+  ok:"#15803d", disabled:"#8a9099", unknown:"#b45309",
+  cooling:"#b91c1c", open:"#b91c1c", half_open:"#b45309", unreachable:"#b91c1c"
+};
+function providerStateFg(state) { return _PROVIDER_STATE_FG[state] || "#8a9099"; }
 function renderRecent(recent) {
   _recentData = recent || [];
   // 来源下拉：用当前数据里的实际来源填充，保留用户已选中的值。
@@ -1061,9 +1122,11 @@ function renderRecent(recent) {
   $("recent-body").innerHTML = rows.length ? rows.map(r => {
     // 降级：通过既有首通道失败后切到本通道，显式标注避免与决策列混淆。
     const srcBadge = r.source === "none" ? '<span class="badge warn">none</span>'
-      : `<span class="badge info">${esc(r.source)}</span>`
+      : providerBadge(r.source, "", "实际承接请求的供应商")
         + (r.fallback_from
-          ? `<br><span class="badge warn" title="决策首选 ${esc(r.fallback_from)} 调用失败，已降级到本通道">↳ 降级自 ${esc(r.fallback_from)}</span>`
+          ? `<br><span style="font-size:11px;color:var(--muted)">↳ 降级自 </span>`
+            + providerBadge(r.fallback_from, "",
+              `决策首选 ${r.fallback_from} 调用失败，已降级到本通道`)
           : "");
     const st = r.ok ? '<span class="badge ok">成功</span>' : '<span class="badge err">失败</span>';
     const cname = r.caller || "-";
@@ -1131,6 +1194,10 @@ function renderRecent(recent) {
 async function loadRecent() {
   try {
     const d = await api("/admin/api/overview");
+    ensureProviderColors([
+      ...(d.adapters || []).map(a => a.cid),
+      ...(d.recent || []).flatMap(r => [r.source, r.fallback_from]),
+    ]);
     renderRecent(d.recent);
     $("recentUpdated").textContent = "更新于 " + new Date().toLocaleTimeString();
   } catch (e) {
@@ -1257,9 +1324,19 @@ async function checkModelHealth() {
 
 // 模型 Token 用量：按 (真实模型, 供应商) 展示落盘明细。
 // 自包含（会被测试按函数名抽到 node 实跑），不引用模块级变量。
-function renderTokenByModel(rows, grandTotal) {
+function renderTokenByModel(rows, grandTotal, colorMap) {
   const esc_ = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => (
     {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+  // 自包含兜底色板（本函数会被按函数名抽到 node 单跑，不能依赖模块级变量）；
+  // 页面正常渲染时 colorMap 传全局供应商色表，保证与其它列表同色。
+  const PAL_ = [
+    {bg:"#dbeafe", fg:"#1d4ed8"}, {bg:"#ede9fe", fg:"#6d28d9"},
+    {bg:"#cffafe", fg:"#0e7490"}, {bg:"#fce7f3", fg:"#be185d"},
+    {bg:"#ffedd5", fg:"#c2410c"}, {bg:"#e0e7ff", fg:"#4338ca"},
+    {bg:"#ccfbf1", fg:"#0f766e"}, {bg:"#fae8ff", fg:"#a21caf"},
+    {bg:"#e2e8f0", fg:"#334155"}, {bg:"#fef9c3", fg:"#854d0e"},
+    {bg:"#dcfce7", fg:"#15803d"}, {bg:"#fee2e2", fg:"#b91c1c"},
+  ];
   const fmt_ = n => {
     const v = Number(n) || 0, a = Math.abs(v);
     if (a < 10000) return v.toLocaleString();
@@ -1279,6 +1356,11 @@ function renderTokenByModel(rows, grandTotal) {
   // 后端快照里 by_model 是 {key: row} 对象，不是数组；两种形态都要能吃。
   const source = Array.isArray(rows) ? rows
     : (rows && typeof rows === "object" ? Object.keys(rows).map(k => rows[k]) : []);
+  const localMap = {};
+  [...new Set(source.map(r => String((r && r.channel) || "")))].filter(Boolean).sort()
+    .forEach((cid, i) => { localMap[cid] = PAL_[i % PAL_.length]; });
+  const pc_ = cid => (colorMap && colorMap[String(cid)])
+    || localMap[String(cid)] || {bg:"#f1f5f9", fg:"#475569"};
   const list = source
     .filter(r => r && r.model && r.channel)
     .map(r => {
@@ -1298,7 +1380,7 @@ function renderTokenByModel(rows, grandTotal) {
       + (Number(r.estimated_completion_tokens) || 0)) > 0 ? " · 含估算" : "";
     return `<tr>
       <td>${esc_(r.model)}</td>
-      <td><span class="badge info">${esc_(r.channel)}</span></td>
+      <td><span class="badge" style="background:${pc_(r.channel).bg};color:${pc_(r.channel).fg}">${esc_(r.channel)}</span></td>
       <td title="${exact_(x.p)}">${fmt_(x.p)}</td>
       <td title="${exact_(x.c)}">${fmt_(x.c)}</td>
       <td title="${exact_(x.total)}${est}">${fmt_(x.total)}</td>
@@ -1312,6 +1394,13 @@ async function loadOverview() {
   try {
     const d = await api("/admin/api/overview");
     const s = d.stats, ads = d.adapters;
+    // 先固定全局供应商色表：概览、请求历史、配置页共用同一套颜色。
+    ensureProviderColors([
+      ...(ads || []).map(a => a.cid),
+      ...(d.model_pool || []).flatMap(m => m.providers || []),
+      ...Object.values(((d.token_history || {}).by_model) || {}).map(r => r && r.channel),
+      ...(d.recent || []).flatMap(r => [r.source, r.fallback_from]),
+    ]);
     // 历史累计 token：落盘账本，重启/热重载不清零；本次统计仍是内存口径。
     const th = d.token_history || {total_tokens: 0, prompt_tokens: 0,
       completion_tokens: 0, estimated_prompt_tokens: 0, estimated_completion_tokens: 0};
@@ -1374,7 +1463,8 @@ async function loadOverview() {
     ).join("");
 
     // 模型级 token 明细：账本新增维度，可能与上方历史总量不等（明细自升级后起算）。
-    $("token-by-model-body").innerHTML = renderTokenByModel(th.by_model, th.total_tokens);
+    $("token-by-model-body").innerHTML = renderTokenByModel(
+      th.by_model, th.total_tokens, providerColorMap());
 
     const POOL_STATE_LABEL = {
       ok: "正常", cooling: "风控冷却", disabled: "已停用",
@@ -1402,10 +1492,9 @@ async function loadOverview() {
       const available = m.available_providers || [];
       const providers = registered.map(cid => {
         const st = states[cid] || "unknown";
-        const cls = st === "ok" ? "info"
-          : (st === "cooling" || st === "open") ? "err" : "warn";
         const label = POOL_STATE_LABEL[st] ?? "未知";
-        return `<span class="badge ${cls}" style="margin-right:4px" title="${esc(cid)}：${esc(label)}">${esc(cid)} · ${esc(label)}</span>`;
+        const c = providerColor(cid);
+        return `<span class="badge" style="margin-right:4px;background:${c.bg};color:${c.fg}" title="${esc(cid)}：${esc(label)}">${esc(cid)}<span style="color:${providerStateFg(st)}"> · ${esc(label)}</span></span>`;
       }).join("");
       const stateKeys = registered.map(cid => states[cid] || "unknown");
       let st;
@@ -1466,7 +1555,7 @@ async function loadOverview() {
         "供应商可达性 = 域名连通探测存活次数 / 探测总次数（不消耗 token）；不同于模型「模型可用」");
       const respTxt = latencyMetricHtml(a.response_latency, a.latency_source);
       return `<tr>
-        <td>${esc(a.name)}<br><span class="mono" style="color:var(--muted)">${esc(a.cid)}</span></td>
+        <td>${esc(a.name)}<br>${providerBadge(a.cid, "", a.name, "mono")}</td>
         <td>${esc(KIND_LABEL[a.kind] || a.kind)}</td>
         <td>P${a.priority}</td>
         <td>${usable}</td>
@@ -1501,13 +1590,16 @@ async function postAct(url, okMsg) {
 
 async function resetAllStats() {
   if (!await askConfirm("确定重置性能统计？\n\n包括：真实调用成功率/延迟、模型健康度、"
-    + "供应商探测统计、最近请求记录。\n\ntoken 统计（本次/历史累计）永不重置，将完整保留。\n"
+    + "供应商探测统计。\n\ntoken 统计（本次/历史累计）与最近请求记录完整保留。\n"
     + "熔断、风控冷却、会话亲和、能力标签不受影响。",
     {title: "重置性能统计", okText: "确定重置", danger: true})) return;
   try {
-    const r = await api("/admin/api/stats/reset", {method: "POST"});
+    const r = await api("/admin/api/stats/reset", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({keep_recent: true}),
+    });
     if (!r.ok) throw new Error(r.error || "重置失败");
-    toast("已重置性能统计；token 统计保持不变");
+    toast("已重置性能统计；token 统计与请求历史保持不变");
     await loadOverview();
   } catch (e) {
     toast("重置统计失败: " + e.message, true);
@@ -1663,9 +1755,8 @@ async function loadConfig() {
 
     $("cfg-msg-box").innerHTML = "";
     $("cfg-save-msg").textContent = "";
-    const probeSel = $("probe-cid");
-    probeSel.innerHTML = channelsDraft.map(c =>
-      `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`).join("");
+    ensureProviderColors(channelsDraft.map(c => c.id));
+    $("probe-cid").innerHTML = probeOptions();
     renderChannelList();
     renderResourcePool();
     renderAutoRouter();
@@ -1673,6 +1764,14 @@ async function loadConfig() {
   } catch (e) {
     toast("加载配置失败: " + e.message, true);
   }
+}
+
+// 「模型检测（按供应商）」下拉也按同一张色表上色。
+function probeOptions() {
+  return (channelsDraft || []).map(c => {
+    const col = providerColor(c.id);
+    return `<option value="${esc(c.id)}" style="background:${col.bg};color:${col.fg}">${esc(c.name)} (${esc(c.id)})</option>`;
+  }).join("");
 }
 
 function renderChannelList() {
@@ -1687,7 +1786,7 @@ function renderChannelList() {
       .join(", ") || "未入池";
     const rt = providerRuntime[c.id] || {};
     return `<tr>
-    <td class="mono">${esc(c.id)}</td>
+    <td>${providerBadge(c.id, "", c.name, "mono")}</td>
     <td>${esc(c.name)}${builtin ? '<span class="builtin-tag">内置</span>' : ""}</td>
     <td>${esc(KIND_LABEL[c.kind] || c.kind)}</td>
     <td>P${esc(c.priority)}</td>
@@ -1791,9 +1890,13 @@ function editChannel(cid) {
     $("in-upstream-key").value = c.upstream_api_key || "proxy";
   } else if (c.kind === "zhanlu") {
     $("in-zl-path").value = c.zl_path || "";
-    $("in-zl-prefix").value = c.name_prefix || "zhanlu-";
     $("in-zl-agent").value = c.agent || "build";
     $("in-zl-variant").value = c.variant || "none";
+    $("in-zl-long-timeout").value = c.long_task_timeout ?? 86400;
+    $("in-zl-auto-abort").checked = c.auto_abort_stale !== false;
+    $("in-zl-dedupe-replay").checked = c.dedupe_replay !== false;
+    $("in-zl-progress-as-content").checked = c.progress_as_content === true;
+    $("in-zl-silent-keepalive").value = c.silent_keepalive_sec ?? 60;
   }
   $("ch-edit-msg").textContent = "";
   $("ch-editor").scrollIntoView({behavior: "smooth"});
@@ -1815,8 +1918,7 @@ async function deleteChannel(cid) {
     });
   }
   if (editingCid === cid) cancelEdit();
-  $("probe-cid").innerHTML = channelsDraft.map(c =>
-    `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`).join("");
+  $("probe-cid").innerHTML = probeOptions();
   renderChannelList();
   renderResourcePool();
   toast("已从草稿移除 " + cid + "，点击右上「保存全部配置」生效");
@@ -1839,9 +1941,10 @@ function kindChanged() {
   if (k === "official" && $("in-base-url").value === "") $("in-base-url").value = "https://api.deepseek.com/v1";
   if (k === "mobilework" && $("in-port-file").value === "") $("in-port-file").value = "~/.mobilework/model-proxy-port";
   if (k === "zhanlu") {
-    if ($("in-zl-prefix").value === "") $("in-zl-prefix").value = "zhanlu-";
     if ($("in-zl-agent").value === "") $("in-zl-agent").value = "build";
     if ($("in-zl-variant").value === "") $("in-zl-variant").value = "none";
+    if ($("in-zl-long-timeout").value === "") $("in-zl-long-timeout").value = 86400;
+    if ($("in-zl-silent-keepalive").value === "") $("in-zl-silent-keepalive").value = 60;
   }
 }
 
@@ -1886,9 +1989,14 @@ function collectChannel() {
     ch.upstream_api_key = $("in-upstream-key").value.trim() || "proxy";
   } else if (kind === "zhanlu") {
     ch.zl_path = $("in-zl-path").value.trim();
-    ch.name_prefix = $("in-zl-prefix").value.trim() || "zhanlu-";
     ch.agent = $("in-zl-agent").value.trim() || "build";
     ch.variant = $("in-zl-variant").value.trim() || "none";
+    ch.long_task_timeout = parseFloat($("in-zl-long-timeout").value) || 86400;
+    ch.auto_abort_stale = $("in-zl-auto-abort").checked;
+    ch.dedupe_replay = $("in-zl-dedupe-replay").checked;
+    ch.progress_as_content = $("in-zl-progress-as-content").checked;
+    ch.silent_keepalive_sec = parseFloat($("in-zl-silent-keepalive").value);
+    if (!isFinite(ch.silent_keepalive_sec) || ch.silent_keepalive_sec < 0) ch.silent_keepalive_sec = 60;
     // 模型表沿用已保存值；新通道使用默认 5 模型
     if (old && old.models) ch.models = old.models;
   }
@@ -1923,8 +2031,7 @@ function saveChannel() {
   // 按优先级排序
   channelsDraft.sort((a, b) => (a.priority || 10) - (b.priority || 10));
   channelsDraft.forEach((c, i) => { c.priority = i + 1; });
-  $("probe-cid").innerHTML = channelsDraft.map(c =>
-    `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`).join("");
+  $("probe-cid").innerHTML = probeOptions();
   renderChannelList();
   renderResourcePool();
   toast("供应商 " + ch.id + " 已加入草稿，点击「保存全部配置」生效");
@@ -2058,7 +2165,8 @@ function renderResourcePool() {
       const x = removable
         ? `<button title="从该模型移除此供应商" onclick="removeProvider(${i}, '${esc(cid)}')">×</button>`
         : "";
-      return `<span class="chip st-${esc(st.state)}" title="${esc(cid)}${esc(tip)}">${esc(cid)}<span class="st-note"> · ${esc(label)}</span>${x}</span>`;
+      const c = providerColor(cid);
+      return `<span class="chip st-${esc(st.state)}" style="background:${c.bg};color:${c.fg}" title="${esc(cid)}${esc(tip)}">${esc(cid)}<span class="st-note" style="color:${providerStateFg(st.state)};opacity:1"> · ${esc(label)}</span>${x}</span>`;
     }).join("");
     return `<div class="pool-item" draggable="true" data-index="${i}"
       ondragstart="poolDragStart(event, ${i})" ondragover="poolDragOver(event, ${i})"
@@ -2202,7 +2310,7 @@ async function probeModels() {
     $("probe-body").innerHTML = probeResults.map((m, i) => `<tr>
       <td><input type="checkbox" class="probe-check" data-index="${i}" checked></td>
       <td class="mono">${esc(m.id)}</td>
-      <td><span class="badge info">${esc(cid)}</span></td>
+      <td>${providerBadge(cid, "", "本次检测所选供应商")}</td>
       <td>${m.context_length ? m.context_length.toLocaleString() : "-"}</td>
       <td>${esc(m.source || "-")}</td>
       <td>${esc(m.desc || "")}</td>
@@ -2302,15 +2410,25 @@ function fmtContext(n) {
 function contextTag(m) {
   const p = m.context_probe || {};
   if (!p.checked_at && !p.context) return "";
-  const ctx = m.context_length || p.context;
   const when = p.checked_at
     ? new Date(p.checked_at * 1000).toLocaleString("zh-CN", {hour12: false}) : "";
-  const tip = ctx
-    ? `上游实测窗口 ${ctx.toLocaleString()} tokens（${esc(p.method || p.source || "preflight")}）· ${when}`
-    : `未测出：${esc(p.detail || "上游未披露窗口")} · ${when}`;
-  return ctx
-    ? `<span class="badge info" style="margin-left:6px" title="${tip}">实测 ${fmtContext(ctx)}</span>`
-    : `<span class="badge warn" style="margin-left:6px" title="${tip}">未测出</span>`;
+  const src = p.source || (p.method ? "preflight" : "");
+  // 只有上游真实披露过窗口才算「实测」；配置清单里预填的 context_length
+  // 不能冒充实测值（zhanlu 的 192K 是手写值，曾被误标成「实测 192K」）。
+  const measured = p.context != null && (src === "preflight" || src === "provider-meta" || !!p.method);
+  const cfgCtx = Number(m.context_length) || 0;
+  let tip;
+  if (measured) {
+    tip = `上游窗口 ${Number(p.context).toLocaleString()} tokens（${esc(p.method || src)}）· ${when}`;
+    const label = src === "provider-meta" ? "官方 " : "实测 ";
+    return `<span class="badge info" style="margin-left:6px" title="${tip}">${label}${fmtContext(p.context)}</span>`;
+  }
+  if (cfgCtx) {
+    tip = `清单预填 ${cfgCtx.toLocaleString()} tokens，未经实测；${esc(p.detail || "上游未披露窗口")} · ${when}`;
+    return `<span class="badge warn" style="margin-left:6px" title="${tip}">清单值 ${fmtContext(cfgCtx)} · 未实测</span>`;
+  }
+  tip = `未测出：${esc(p.detail || "上游未披露窗口")} · ${when}`;
+  return `<span class="badge warn" style="margin-left:6px" title="${tip}">未测出</span>`;
 }
 
 let ctxProbing = false;

@@ -173,6 +173,31 @@ def main():
     check("掩码密码沿用旧值", out2["admin_auth"]["password"] == "keepme",
           out2["admin_auth"])
 
+    print("== A6 重置性能统计保留请求历史 ==")
+    rc = make_client(cfg)
+    rc.post("/admin/api/login", json={"username": "admin", "password": "admin"})
+    for i in range(3):
+        rc.app.state.recent_buffer.add(time="R%d" % i, caller="Trae", ok=True)
+    ad = rc.app.state.pool.adapters[0]
+    ad.record(True, latency=1.5, prompt_tokens=10, completion_tokens=2)
+    check("重置前有调用统计", ad.stats()["ok"] == 1)
+    r = rc.post("/admin/api/stats/reset")
+    body = r.json()
+    check("默认重置成功", r.status_code == 200 and body.get("ok"), r.text[:160])
+    check("默认不清请求历史", len(rc.app.state.recent_buffer.snapshot()) == 3,
+          len(rc.app.state.recent_buffer.snapshot()))
+    check("cleared.recent_requests=False", body["cleared"]["recent_requests"] is False,
+          body["cleared"])
+    check("preserved 含 recent_requests/token", "recent_requests" in body["preserved"]
+          and "token_history" in body["preserved"], body["preserved"])
+    check("调用统计已清零", ad.stats()["ok"] == 0 and ad.stats()["fail"] == 0)
+    check("本次 token 未清零", ad.stats()["prompt_tokens"] == 10)
+    r2 = rc.post("/admin/api/stats/reset", json={"keep_recent": True})
+    check("显式 keep_recent 仍保留", len(rc.app.state.recent_buffer.snapshot()) == 3)
+    r3 = rc.post("/admin/api/stats/reset", json={"keep_recent": False})
+    check("显式关闭才清历史", r3.json()["cleared"]["recent_requests"] is True
+          and len(rc.app.state.recent_buffer.snapshot()) == 0, r3.text[:160])
+
     print("\n%d PASS, %d FAIL" % (PASS, FAIL))
     return 0 if FAIL == 0 else 1
 

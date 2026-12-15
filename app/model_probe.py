@@ -167,10 +167,12 @@ def probe_zhanlu(ch):
         }
     table = dict(DEFAULT_MODELS)
     table.update(ch.get("model_table") or {})
-    prefix = ch.get("name_prefix") or "zhanlu-"
+    # 裸模型名上报，与其他供应商一样由资源池/aggregate_models 追加 @通道。
     out = [
-        _entry(prefix + short, owned_by="zhanlu", source="builtin",
-               context_length=196608, desc="Zhanlu 本地 CLI（" + mid + "）")
+        # 不带手写上下文：真实窗口由 zl serve /provider 的 limit.context 提供，
+        # admin_routes.admin_probe_models 会用官方元数据覆盖这里。
+        _entry(short, owned_by="zhanlu", source="builtin",
+               context_length=0, desc="Zhanlu 本地 CLI（" + mid + "）")
         for short, mid in table.items()
     ]
     return out, "来源：Zhanlu 内置清单（zl CLI 无 /models 接口）", ""

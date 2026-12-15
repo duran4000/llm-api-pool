@@ -1,6 +1,6 @@
 """
 Zhanlu 适配器回归测试：
-  - 模型名解析（zhanlu- 前缀 / 原名 / modelID）
+  - 模型名解析（裸名 / modelID）
   - OpenAI messages -> Kilo parts 转换
   - 响应 -> OpenAI 格式 + token 口径（不把 agent 框架 cache 计入）
   - 流式 SSE 分片
@@ -39,12 +39,12 @@ def make_adapter():
 
 def test_resolve():
     a = make_adapter()
-    check("前缀名解析", a._resolve("zhanlu-glm-5.3") == ("glm-5.3", "moma/glm-5.3"),
-          str(a._resolve("zhanlu-glm-5.3")))
+    check("裸名解析", a._resolve("glm-5.3") == ("glm-5.3", "moma/glm-5.3"),
+          str(a._resolve("glm-5.3")))
     check("原名解析", a._resolve("deepseek-v4.1-flash")[1] == "moma/deepseek-v4.1-flash")
     check("modelID 解析", a._resolve("moma/qwen3.6-35b-a3b")[0] == "qwen3.6-35b-a3b")
     check("未知模型", a._resolve("gpt-9") == (None, None))
-    check("supports_model 真", a.supports_model("zhanlu-glm-5.3"))
+    check("supports_model 真", a.supports_model("glm-5.3"))
     check("supports_model 假", not a.supports_model("gpt-9"))
 
 
@@ -53,7 +53,9 @@ def test_list_models():
     models = a.list_models()
     ids = [m["id"] for m in models]
     check("模型数量=5", len(models) == 5, str(ids))
-    check("全部带前缀", all(m["id"].startswith("zhanlu-") for m in models), str(ids))
+    # 2026-12-15 起只报裸名，由资源池/aggregate_models 追加 @通道
+    check("上报裸名与模型表一致", set(ids) == set(a.model_table), str(ids))
+    check("裸名可解析", a._resolve(ids[0])[1] and "moma/" in a._resolve(ids[0])[1])
     check("owned_by=zhanlu", all(m["owned_by"] == "zhanlu" for m in models))
 
 
@@ -74,6 +76,76 @@ def test_messages_to_parts():
     check("list content 取文本", p2[0]["text"] == "A\nB", str(p2))
 
 
+def test_multimodal_parts():
+    """图片/音频必须转成 Kilo file part，不能被静默丢弃。"""
+    png = "data:image/png;base64,iVBORw0KGgo="
+    parts = ZhanluAdapter._messages_to_parts([
+        {"role": "user", "content": [
+            {"type": "text", "text": "这张图是什么"},
+            {"type": "image_url", "image_url": {"url": png}},
+        ]},
+    ])
+    check("文本 part 保留", parts[0]["type"] == "text" and parts[0]["text"] == "这张图是什么",
+          json.dumps(parts, ensure_ascii=False))
+    check("追加 file part", len(parts) == 2 and parts[1]["type"] == "file",
+          json.dumps(parts, ensure_ascii=False))
+    check("mime 从 data URI 推断", parts[1]["mime"] == "image/png"
+          and parts[1]["filename"] == "image.png" and parts[1]["url"] == png, parts[1])
+
+    jpg = "data:image/jpeg;base64,/9j/4AAQ"
+    audio = {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+    p2 = ZhanluAdapter._messages_to_parts([
+        {"role": "user", "content": "上一轮"},
+        {"role": "assistant", "content": "好"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "看图听音"},
+            {"type": "image_url", "image_url": {"url": jpg}},
+            audio,
+        ]},
+    ])
+    files = [p for p in p2 if p.get("type") == "file"]
+    check("两种附件都转发", len(files) == 2, json.dumps(files, ensure_ascii=False))
+    check("jpeg mime/扩展名", files[0]["mime"] == "image/jpeg"
+          and files[0]["filename"] == "image.jpg", files[0])
+    check("音频转 data URI", files[1]["mime"] == "audio/wav"
+          and files[1]["url"] == "data:audio/wav;base64,AAAA", files[1])
+    check("附件在文本之后", [p["type"] for p in p2][-2:] == ["file", "file"], p2)
+
+    p3 = ZhanluAdapter._messages_to_parts([
+        {"role": "user", "content": [{"type": "image_url",
+                                      "image_url": {"url": "https://x.test/a.png"}}]}])
+    check("http 图片也转发", any(p.get("type") == "file" and p["mime"] == "image/png"
+                                 for p in p3), p3)
+    # 纯文本路径必须与改动前完全一致
+    plain = ZhanluAdapter._messages_to_parts([
+        {"role": "user", "content": [{"type": "text", "text": "纯文本"}]}])
+    check("纯文本路径不变", plain == [{"type": "text", "text": "纯文本"}], plain)
+
+
+def test_strip_progress():
+    """进度走 content 通道后会被 Trae 当正文回传；必须剥离标记段，不污染 Kilo 上下文。"""
+    b, e = "<!--zl-progress-->", "<!--/zl-progress-->"
+    # 单段包裹：只留真实正文
+    s = b + "\n[执行] bash\n$ dir\n" + e + "\n这是真实回答"
+    check("剥离单段进度", ZhanluAdapter._strip_progress(s).strip() == "这是真实回答",
+          repr(ZhanluAdapter._strip_progress(s)))
+    # 多段
+    s2 = "开头" + b + "进度1" + e + "中间" + b + "进度2" + e + "结尾"
+    check("剥离多段进度", ZhanluAdapter._strip_progress(s2) == "开头中间结尾",
+          repr(ZhanluAdapter._strip_progress(s2)))
+    # 未闭合（客户端截断）：丢标记后全部
+    check("未闭合丢到末尾", ZhanluAdapter._strip_progress("真实" + b + "残留进度") == "真实")
+    # 无标记原样
+    check("无标记原样", ZhanluAdapter._strip_progress("普通回答") == "普通回答")
+    # 端到端：回传历史里的进度被剥离，不进 parts
+    parts = ZhanluAdapter._messages_to_parts([
+        {"role": "user", "content": "继续"},
+        {"role": "assistant", "content": b + "[执行] bash" + e + "\n真实上轮回复"},
+    ])
+    joined = " ".join(p["text"] for p in parts)
+    check("回传历史不含进度", "[执行]" not in joined and "真实上轮回复" in joined, joined)
+
+
 def test_usage口径():
     a = make_adapter()
     fake_result = {
@@ -90,7 +162,7 @@ def test_usage口径():
     a._new_session = lambda base, auth: {"id": "ses_test"}
     a._request = lambda *args, **kw: fake_result
     resp, source, usage = a.chat(
-        {"model": "zhanlu-deepseek-v4.1-flash",
+        {"model": "deepseek-v4.1-flash",
          "messages": [{"role": "user", "content": "hi"}]}, stream=False)
     check("文本提取", resp["choices"][0]["message"]["content"] == "收到")
     check("prompt=input 仅本轮", usage["prompt_tokens"] == 364, str(usage))
@@ -119,11 +191,12 @@ def test_roundtrip_payload():
     a._ensure_server = lambda: ("http://127.0.0.1:1", "Basic x")
     a._new_session = lambda base, auth: {"id": "ses_test"}
     def fake_request(method, path, payload=None, **kw):
-        captured["method"], captured["path"], captured["payload"] = method, path, payload
+        if method == "POST":
+            captured["method"], captured["path"], captured["payload"] = method, path, payload
         return {"info": {"tokens": {"input": 1, "output": 1}},
                 "parts": [{"type": "text", "text": "ok"}]}
     a._request = fake_request
-    a.chat({"model": "zhanlu-glm-5.3-flash",
+    a.chat({"model": "glm-5.3-flash",
             "messages": [{"role": "user", "content": "测试"}]}, stream=False)
     check("POST message", captured.get("method") == "POST"
           and captured.get("path") == "/session/ses_test/message", str(captured.get("path")))
@@ -139,6 +212,8 @@ def main():
     test_resolve()
     test_list_models()
     test_messages_to_parts()
+    test_multimodal_parts()
+    test_strip_progress()
     test_usage口径()
     test_stream_sse()
     test_roundtrip_payload()

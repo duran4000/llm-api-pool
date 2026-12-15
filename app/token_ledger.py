@@ -65,6 +65,12 @@ class TokenLedger:
                     model, channel = item.get("model"), item.get("channel")
                     if not isinstance(model, str) or not isinstance(channel, str):
                         continue
+                    # 历史账本迁移：早期 zhanlu 通道把通道名当模型名前缀
+                    # （"通道id-模型名"）。归一成裸名并合并，数值只累加不清零。
+                    # 幂等，磁盘已是新名时不会再动。
+                    legacy_prefix = channel + "-"
+                    if channel == "zhanlu" and model.startswith(legacy_prefix):
+                        model = model[len(legacy_prefix):]
                     row = {"model": model, "channel": channel}
                     for f in ("prompt_tokens", "completion_tokens",
                               "estimated_prompt_tokens", "estimated_completion_tokens"):
@@ -73,7 +79,18 @@ class TokenLedger:
                         v = item.get(f, 0.0)
                         row[f] = float(v) if isinstance(v, (int, float)) else 0.0
                     # 不信任磁盘上的旧键，按 model/channel 规范化，避免串账。
-                    self.data["by_model"][_model_key(model, channel)] = row
+                    key = _model_key(model, channel)
+                    dest = self.data["by_model"].get(key)
+                    if dest is None:
+                        self.data["by_model"][key] = row
+                        continue
+                    # 同键合并（旧前缀行 + 新名行可能同时存在）：只累加，不动总量。
+                    for f in ("prompt_tokens", "completion_tokens",
+                              "estimated_prompt_tokens", "estimated_completion_tokens"):
+                        dest[f] += row[f]
+                    firsts = [v for v in (dest.get("first_at", 0.0), row["first_at"]) if v]
+                    dest["first_at"] = min(firsts) if firsts else 0.0
+                    dest["last_at"] = max(dest.get("last_at", 0.0), row["last_at"])
         except Exception:  # noqa: BLE001 坏文件不该挡住启动
             pass
 

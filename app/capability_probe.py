@@ -13,6 +13,8 @@
 判定不能只看 HTTP 200：MiniMax 实测会静默忽略 `input_audio` 并返回 200，
 所以先用同样的纯文本请求取 prompt_tokens 基线，再对比带模态请求的用量；
 只有用量明显增加才算「真处理了」。上游不返回 usage 时才退化为「接受即算」。
+上游临时故障（含 MobileWork 把远端 5xx 包成 HTTP 400）一律算「没测出来」，
+返回 ok:False，不缓存、不写盘，绝不把已有能力覆盖成纯文本。
 
 默认只探 image / audio：这两个能稳定构造极小样本。
 image 先试内联 data URI，被拒再试公开 PNG URL；样本本身必须合法，
@@ -23,6 +25,7 @@ web 通道有网页风控，一律跳过主动探测，只标 text。
 import base64
 import io
 import json
+import re
 import threading
 import time
 import wave
@@ -113,12 +116,39 @@ def _prompt_tokens(resp):
         return None
 
 
+# 上游临时故障的特征。MobileWork 会把远端 5xx 包成 HTTP 400 返回：
+#   {"error":{"code":"MW104030003","httpStatus":503,...,"message":"Model HTTP 503"}}
+# 只看外层 status=400 会把它误判成「明确不支持图片」，把已有的 text+image
+# 覆盖成 text（2026-12-15 实测踩过：故障期重测后能力被清掉，image_data_uri
+# 却残留 true）。识别这些特征后按「探测无法完成」处理，绝不写盘覆盖。
+_UPSTREAM_5XX_RE = re.compile(
+    r'"httpStatus"\s*:\s*5\d\d|httpStatus[^\d]{0,8}5\d\d'
+    r'|HTTP\s*5\d\d|status_code[^\d]{0,8}5\d\d'
+    r'|"code"\s*:\s*5\d\d', re.I)
+
+
+def _upstream_failure(err):
+    """是否为「上游临时不可用」而非「明确不支持该模态」。"""
+    status = getattr(err, "status", None)
+    if isinstance(status, int) and status >= 500:
+        return True
+    msg = str(getattr(err, "message", "") or err)
+    low = msg.lower()
+    return (bool(_UPSTREAM_5XX_RE.search(msg))
+            or "socket hang up" in low
+            or "upstream request failed" in low
+            or "connection reset" in low)
+
+
 def _rejected(err):
     """上游明确拒绝该请求形态（可据此判定「不支持这个部件形态」）。
 
     注意 MobileWork 适配器把 HTTP 400 也归到 UPSTREAM_UNAVAILABLE，
     所以优先看状态码：4xx（除鉴权/限流）都是「明确不支持」。
+    但外层 400 里包着远端 5xx 时属于上游故障，必须先排除。
     """
+    if _upstream_failure(err):
+        return False
     if isinstance(err, UpstreamError):
         if err.status is not None:
             return 400 <= err.status < 500 and err.status not in (401, 403, 429)
@@ -170,6 +200,30 @@ class CapabilityProbe:
             with self._lock:
                 self._cache[key] = out
             return out
+
+        # zhanlu 经 zl CLI 转发：适配器过去只取 text 部件，图片根本没送到上游，
+        # 用极小请求 + prompt_tokens 判能力必然假阴性（还会真的起一个 Kilo 会话）。
+        # zl serve /provider 已给出权威的 capabilities.input.*，直接采信。
+        if (getattr(adapter, "kind", "") == "zhanlu"
+                and hasattr(adapter, "meta_for")):
+            info = adapter.meta_for(model) or {}
+            inp = info.get("input") or {}
+            if inp:
+                caps = ["text"] + [k for k in ("image", "audio", "video")
+                                   if inp.get(k)]
+                results = {k: {"ok": bool(inp.get(k)),
+                               "accepted": bool(inp.get(k)),
+                               "detail": "zl /provider capabilities.input.%s=%s"
+                                         % (k, bool(inp.get(k)))}
+                           for k in ("image", "audio")}
+                out = {"ok": True, "model": model, "cid": cid,
+                       "capabilities": caps, "results": results,
+                       "image_data_uri": True if inp.get("image") else None,
+                       "detail": "按 zl /provider 官方元数据判定（未发极小请求）",
+                       "checked_at": time.time(), "cached": False}
+                with self._lock:
+                    self._cache[key] = out
+                return out
 
         baseline = None
         try:

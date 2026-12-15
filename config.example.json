@@ -32,6 +32,22 @@
       ],
       "enabled": true,
       "capabilities": ["text"]
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "providers": [
+        "zhanlu"
+      ],
+      "enabled": false,
+      "capabilities": ["text"]
+    },
+    {
+      "id": "glm-5.3-flash",
+      "providers": [
+        "zhanlu"
+      ],
+      "enabled": false,
+      "capabilities": ["text"]
     }
   ],
   "auto_router": {
@@ -139,10 +155,14 @@
       "name": "Zhanlu 本地 CLI",
       "priority": 8,
       "zl_path": "X:/opengpt/Zhanlu/resources/app/zhanlu-agent/bin/zl.exe",
-      "name_prefix": "zhanlu-",
       "agent": "build",
       "variant": "none",
-      "timeout": 600,
+      "timeout": 90,
+      "long_task_timeout": 86400,
+      "auto_abort_stale": true,
+      "dedupe_replay": true,
+      "silent_keepalive_sec": 60,
+      "progress_as_content": false,
       "enabled": false,
       "models": {
         "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",

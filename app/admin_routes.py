@@ -16,7 +16,7 @@ POST /admin/api/model-pool/context-probe  实测单个模型的上下文窗口�
 POST /admin/api/guard/clear  手动解除 web 风控
 POST /admin/api/affinity/clear 清空会话亲和
 POST /admin/api/breaker/reset 复位所有熔断器
-POST /admin/api/stats/reset   重置性能统计（调用/健康度/探测/最近请求）；token 永不重置
+POST /admin/api/stats/reset   重置性能统计（调用/健康度/探测）；token 与请求历史永不重置
 """
 import json
 import time
@@ -357,7 +357,7 @@ async def admin_config_put(request: Request):
         raise HTTPException(status_code=400, detail="非法的 JSON 请求体")
 
     # 旧配置以磁盘为准（封禁现场由 _persist_guard 直接写盘、页面掩码不覆盖），
-    # 同时用于内置通道保护：web / mobilework 可改名但不可删除。
+    # 同时用于内置通道保护：web / mobilework / zhanlu 可改名但不可删除。
     path = request.app.state.config_path
     old_cfg = request.app.state.config
     try:
@@ -415,7 +415,27 @@ def admin_probe_models(cid: str, request: Request):
     ch = next((c for c in (cfg.get("channels") or []) if c.get("id") == cid), None)
     if ch is None:
         raise HTTPException(status_code=404, detail="未知通道 %r" % cid)
-    return JSONResponse(probe_channel(ch))
+    result = probe_channel(ch)
+    # zhanlu 的内置清单只带手写 context_length；用 zl serve /provider 的
+    # 官方模型元数据覆盖，避免把推测值显示成实测窗口。
+    if (ch.get("kind") or "").strip().lower() == "zhanlu":
+        adapter = request.app.state.pool.by_id(cid)
+        if adapter is not None and hasattr(adapter, "meta_for"):
+            used = 0
+            for m in result.get("models") or []:
+                info = adapter.meta_for(m.get("id"))
+                if not info or not info.get("context"):
+                    continue
+                m["context_length"] = info["context"]
+                m["source"] = "provider-meta"
+                inputs = "/".join(k for k, v in (info.get("input") or {}).items() if v)
+                m["desc"] = "Zhanlu 官方元数据：窗口 %d tokens，输入 %s" % (
+                    info["context"], inputs or "text")
+                used += 1
+            if used:
+                result["note"] = ("来源：zl serve /provider 官方模型元数据"
+                                  "（%d 个模型的真实窗口与输入模态）" % used)
+    return JSONResponse(result)
 
 
 @router.post("/admin/api/health/check")
@@ -597,9 +617,13 @@ async def admin_pool_context_probe(request: Request):
         for entry in disk_cfg.get("model_pool") or []:
             if str(entry.get("id") or "").strip() != model:
                 continue
+            method = result.get("method") or ""
+            source = (("provider-meta" if method == "provider-meta" else "preflight")
+                      if result.get("ok") else "unmeasured")
+            result["source"] = source
             entry["context_probe"] = {
                 "context": result.get("context"),
-                "source": "preflight" if result.get("ok") else "unmeasured",
+                "source": source,
                 "method": result.get("method") or "",
                 "detail": result.get("detail") or "",
                 "checked_at": result.get("checked_at"),
@@ -655,14 +679,20 @@ def admin_breaker_reset(request: Request):
 
 
 @router.post("/admin/api/stats/reset")
-def admin_stats_reset(request: Request):
-    """重置性能统计：真实调用、模型健康度、供应商探测、最近请求记录。
+async def admin_stats_reset(request: Request):
+    """重置性能统计：真实调用、模型健康度、供应商探测。
 
-    硬规矩：token 统计永不重置——本次与历史 token 全部保留。
+    硬规矩：token 统计永不重置——本次与历史 token 全部保留；请求历史
+    （recent_buffer）同样保留，除非显式传 {"keep_recent": false}。
     也不动熔断、风控冷却、会话亲和、能力标签与模型启停——它们各有独立入口，
     混在一起清会让「谁把通道放行了」变得不可追溯。
     """
     _require_admin(request)
+    try:
+        data = json.loads((await request.body()).decode("utf-8") or b"{}")
+    except Exception:
+        data = {}
+    keep_recent = bool(data.get("keep_recent", True))
     pool = request.app.state.pool
     mh = getattr(request.app.state, "model_health", None)
     hm = pool.health_monitor
@@ -677,7 +707,7 @@ def admin_stats_reset(request: Request):
     if ranker is not None:
         ranker.reset()  # 清排序冷却/轮转，下一轮按新样本重排
     recent = getattr(request.app.state, "recent_buffer", None)
-    if recent is not None and hasattr(recent, "clear"):
+    if not keep_recent and recent is not None and hasattr(recent, "clear"):
         recent.clear()
     # token 统计（本次 + 历史账本）永不重置：性能重置不得触碰 token 数据。
     return JSONResponse({
@@ -686,7 +716,8 @@ def admin_stats_reset(request: Request):
             "adapters": len(pool.adapters),
             "model_health": mh is not None,
             "health_monitor": hm is not None,
-            "recent_requests": recent is not None,
+            "recent_requests": not keep_recent and recent is not None,
         },
-        "preserved": ["token_current", "token_history"],
+        "preserved": ["token_current", "token_history"]
+                     + (["recent_requests"] if keep_recent else []),
     })

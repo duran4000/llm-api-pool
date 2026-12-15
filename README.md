@@ -153,7 +153,7 @@ web 通道有风控，跳过探测只标文本；视频暂无可靠最小样本�
 | 字段 | 说明 |
 |---|---|
 | `id` | 通道唯一 id（pool_channel 指定用） |
-| `kind` | `web` / `official` / `mobilework` |
+| `kind` | `web` / `official` / `mobilework` / `zhanlu` |
 | `priority` | 数字，1 最高优先级 |
 | `name` | 展示名 |
 
@@ -161,6 +161,11 @@ web 通道有风控，跳过探测只标文本；视频暂无可靠最小样本�
 - **official**：`api_key`/`base_url`/`timeout`。标准 OpenAI 格式，支持 function calling。
 - **mobilework**：`port_file`（MobileWork 动态端口文件）、`models`（模型映射表，内置
   `auto`/`coding`/`dsv4.1-flash` 默认值）、`timeout`。
+- **zhanlu**：`zl_path` / `agent` / `variant` / `models`（短名 -> `moma/xxx`）、
+  `long_task_timeout` / `auto_abort_stale` / `dedupe_replay` /
+  `silent_keepalive_sec` / `progress_as_content`。对外模型名为 `模型名@zhanlu`；
+  `variant=none` 表示不启用模型变体（用默认参数）。
+- `web` / `mobilework` / `zhanlu` 是内置通道：可改名、可启停，不可删除或改类型。
 
 ## 配置管理页面
 

@@ -85,6 +85,9 @@ def _client_host(host):
 
 HEALTH_URL = "http://%s:%d/healthz" % (_client_host(BRIDGE_HOST), BRIDGE_PORT)
 ADMIN_URL = "http://%s:%d/admin" % (_client_host(BRIDGE_HOST), BRIDGE_PORT)
+# 状态探测超时：0.4s 在系统繁忙时会假阴性（2026-12-14 13:01 曾据此误杀活进程）。
+# 放宽到 1.5s；start/stop 内部快速轮询仍用 0.4s，避免拉长启停等待。
+PROBE_TIMEOUT = 1.5
 
 LOG_DIR = str(logs_dir())
 ERR_PATH = os.path.join(LOG_DIR, "pool.err.log")
@@ -143,6 +146,18 @@ def set_autostart(enable):
 
 
 # ---------------------------------------------------------------- 服务管理
+def should_heal(down_streak, proc_alive, health_ok):
+    """端口连续不通时是否触发自愈重启。
+
+    healthz 还正常 → 端口探测假阴性，绝不重启；
+    进程还活着 → 多观察几轮（约 18 秒），避免繁忙/瞬时卡顿误杀活服务；
+    进程已死 → 连续 2 轮（约 6 秒）即重启，保持原有恢复速度。
+    """
+    if health_ok:
+        return False
+    return down_streak >= (6 if proc_alive else 2)
+
+
 class BridgeService:
     def __init__(self):
         self.proc = None
@@ -173,7 +188,7 @@ class BridgeService:
             return False, str(exc)
 
     def status_text(self):
-        if not self.port_listening():
+        if not self.port_listening(timeout=PROBE_TIMEOUT):
             return "已停止"
         ok, _ = self.health()
         return "运行中" if ok else "运行中（异常）"
@@ -244,11 +259,74 @@ class BridgeService:
                 time.sleep(0.3)
             return False, "启动超时"
 
+    @staticmethod
+    def _child_pids(parent_pid, exe_name):
+        """Toolhelp32 快照：取指定父进程名下直接子进程 PID（纯 ctypes，零额外进程）。
+
+        Job Object 是主回收路径；这里是兜底——若服务进程已在别人的 job 里导致
+        AssignProcessToJobObject 失败，托盘 stop 时仍能回收它自起的 zl.exe。
+        """
+        TH32CS_SNAPPROCESS = 0x2
+        INVALID_HANDLE_VALUE = -1
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        h = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if h == INVALID_HANDLE_VALUE:
+            return []
+        out = []
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not kernel32.Process32FirstW(h, ctypes.byref(pe)):
+                return []
+            while True:
+                if (pe.th32ParentProcessID == parent_pid
+                        and pe.szExeFile.lower() == exe_name.lower()):
+                    out.append(pe.th32ProcessID)
+                if not kernel32.Process32NextW(h, ctypes.byref(pe)):
+                    break
+        finally:
+            kernel32.CloseHandle(h)
+        return out
+
     def stop(self):
         with self.lock:
             me = self.proc
             self.proc = None
             if me and me.poll() is None:
+                # 先回收服务自起的 zl.exe：Job Object 主路径失效时的兜底。
+                zl_children = self._child_pids(me.pid, "zl.exe")
+                for pid in zl_children:
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/PID", str(pid), "/F"],
+                            capture_output=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        log("stop: 已回收 zl.exe 子进程 pid=%s" % pid)
+                    except Exception as exc:
+                        log("stop: 回收 zl.exe 失败 %r" % exc)
                 try:
                     me.terminate()
                     try:
@@ -290,8 +368,9 @@ class BridgeService:
         try:
             out = subprocess.run(
                 ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ).stdout
+            ).stdout or ""
         except Exception:
             return None
         needle = "%s:%d" % (host, port)
@@ -653,22 +732,31 @@ class TrayApp:
                             % (self._last_explorer_pid, exp_pid))
                     self._last_explorer_pid = exp_pid
                     self._add_icon(self.hicon, "LLM API Pool - %s\n%s" % (
-                        "运行中" if self.service.port_listening() else "已停止", ADMIN_URL))
+                        "运行中" if self.service.port_listening(timeout=PROBE_TIMEOUT)
+                        else "已停止", ADMIN_URL))
                     last = None  # 强制下一轮刷新状态与图标
                     continue
-                if self.service.port_listening():
+                if self.service.port_listening(timeout=PROBE_TIMEOUT):
                     down_streak = 0
                     ok, _ = self.service.health()
                     state = "ok" if ok else "warn"
                     text = "运行中" if ok else "运行中（异常）"
                 else:
                     state, text = "down", "已停止"
-                    # 服务意外退出自愈：连续 2 轮（约 6 秒）端口不通才动作，
-                    # 避免服务刚启动尚未监听时误判。手动重启期间 _healing 为真，跳过。
+                    # 服务意外退出自愈：连续端口不通才动作，避免刚启动尚未监听时误判。
+                    # 重启前双确认：healthz 仍正常 = 探测假阴性；进程还活着则多观察几轮。
+                    # 手动重启期间 _healing 为真，跳过。
                     down_streak += 1
                     if down_streak >= 2 and not self._healing and not self._stop_flag.is_set():
-                        self._healing = True
-                        threading.Thread(target=self._heal_service, daemon=True).start()
+                        proc = self.service.proc
+                        proc_alive = bool(proc is not None and proc.poll() is None)
+                        health_ok, _ = self.service.health()
+                        if should_heal(down_streak, proc_alive, health_ok):
+                            self._healing = True
+                            threading.Thread(target=self._heal_service, daemon=True).start()
+                        elif health_ok:
+                            log("自愈跳过：healthz 正常，端口探测误判")
+                            down_streak = 0
                 if state != last:
                     icon = {"ok": ICON_GREEN, "warn": ICON_AMBER, "down": ICON_RED}[state]
                     h = load_icon(icon)
@@ -863,7 +951,7 @@ class TrayApp:
         if not self.hwnd:
             raise RuntimeError("创建托盘窗口失败：%s" % ctypes.GetLastError())
 
-        running = self.service.port_listening()
+        running = self.service.port_listening(timeout=PROBE_TIMEOUT)
         self.hicon = load_icon(ICON_GREEN if running else ICON_RED)
         self._add_icon(self.hicon, "LLM API Pool - %s\n%s" % (
             "运行中" if running else "已停止", ADMIN_URL))

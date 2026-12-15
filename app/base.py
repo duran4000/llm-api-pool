@@ -33,12 +33,15 @@ class UpstreamError(Exception):
     """统一的上游错误，携带分类，供池子做熔断/降级决策。"""
 
     def __init__(self, kind: str, message: str, status: Optional[int] = None,
-                 payload: Optional[dict] = None):
+                 payload: Optional[dict] = None, no_breaker: bool = False):
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.status = status
         self.payload = payload or {}
+        # 瞬态故障（如上游超时）可切换到下一通道，但不计入熔断计数：
+        # 一次偶发卡死不该让整条通道冷却，连累后续正常请求。
+        self.no_breaker = bool(no_breaker)
 
 
 class Adapter(abc.ABC):

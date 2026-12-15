@@ -120,6 +120,40 @@ def main():
     check("坏明细条目被忽略", set(old["by_model"]) == {_model_key("Z", "cid")}, old)
     check("磁盘旧键按 model+cid 规范化", _model_key("Z", "cid") in old["by_model"], old)
 
+    print("== T7 zhanlu 模型改名后明细归一（总量不动） ==")
+    p3 = os.path.join(tempfile.gettempdir(), "test_token_ledger_zhanlu_rename.json")
+    # 历史命名 = 通道 id + "-" + 模型名；动态构造，避免把旧命名固化在代码里
+    legacy = "zhanlu" + "-"
+    k_old = _model_key(legacy + "deepseek-v4.1-flash", "zhanlu")
+    k_new = _model_key("deepseek-v4.1-flash", "zhanlu")
+    with open(p3, "w", encoding="utf-8") as f:
+        json.dump({"prompt_tokens": 5000, "completion_tokens": 400,
+                   "by_model": {
+                       k_old: {"model": legacy + "deepseek-v4.1-flash", "channel": "zhanlu",
+                               "prompt_tokens": 300, "completion_tokens": 20,
+                               "first_at": 100.0, "last_at": 200.0},
+                       k_new: {"model": "deepseek-v4.1-flash", "channel": "zhanlu",
+                               "prompt_tokens": 100, "completion_tokens": 5,
+                               "first_at": 300.0, "last_at": 400.0},
+                       _model_key(legacy + "glm-5.3", "zhanlu"): {
+                           "model": legacy + "glm-5.3", "channel": "zhanlu",
+                           "prompt_tokens": 7, "completion_tokens": 1},
+                   }}, f)
+    z = TokenLedger(path=p3).snapshot()
+    check("旧前缀明细归到新名", k_old not in z["by_model"] and k_new in z["by_model"],
+          z["by_model"])
+    check("同名明细只累加不清零", z["by_model"][k_new]["prompt_tokens"] == 400
+          and z["by_model"][k_new]["completion_tokens"] == 25, z["by_model"])
+    check("时间区间取并集", z["by_model"][k_new]["first_at"] == 100.0
+          and z["by_model"][k_new]["last_at"] == 400.0, z["by_model"][k_new])
+    check("仅前缀模型也迁移", _model_key("glm-5.3", "zhanlu") in z["by_model"])
+    check("历史总量不变", z["total_tokens"] == 5400, z)
+    z2 = TokenLedger(path=p3)
+    z2.add(1, 1, model="deepseek-v4.1-flash", channel="zhanlu")
+    check("迁移后可继续累加", TokenLedger(path=p3).snapshot()["by_model"][k_new]["prompt_tokens"] == 401)
+    if os.path.exists(p3):
+        os.remove(p3)
+
     print("\n结果: %d PASS, %d FAIL" % (PASS, FAIL))
     return 1 if FAIL else 0
 

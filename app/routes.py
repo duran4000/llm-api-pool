@@ -6,6 +6,7 @@ OpenAI 兼容路由 + 状态端点
 /v1/status             （池子与通道状态，需鉴权）
 /healthz               （免鉴权健康检查）
 """
+import asyncio
 import json
 import logging
 import time
@@ -24,8 +25,25 @@ from config_paths import logs_dir
 from model_health import is_quota_exhausted
 import rc_trace
 import chain_fail_trace
+from zhanlu_progress import ZhanluProgress
 
 router = APIRouter()
+log = logging.getLogger("pool.routes")
+
+# zhanlu(Kilo) 长任务 SSE 保活：Kilo 的 message 端点一次性返回完整 JSON，agent
+# 执行数分钟期间链路上一个字节都没有，Trae 客户端读超时约 90s 会先断开（4028）。
+# 只对 zhanlu + stream=True 启用：task 未完成时定时发 SSE 注释帧（非 data:、非正文，
+# 不会污染对话历史与 token 统计），socket 有字节即可重置客户端读超时。
+ZHANLU_HEARTBEAT_INTERVAL = 15          # 秒；15s 一帧，远小于 90s 读超时
+ZHANLU_HEARTBEAT_FRAME = b": ping\n\n"  # SSE 注释帧，OpenAI 客户端忽略但不计时超时
+
+# 静默期「有效 data: 帧」保活（方案 B）。2026-12-15 实测：Trae 云端对长时间无
+# 有效 SSE 事件的 round 有 ~300s 看门狗，到点会原样重放整条请求（两次重放分别
+# 在首个有效帧后 300.7s / 301.2s），于是新旧后台任务并行。: ping 是注释帧，
+# 只重置 socket 读超时，不被当成有效事件。静默超过该秒数后补一帧带进度标记的
+# 有效 data: 帧，持续重置看门狗；默认值与 ZhanluAdapter.DEFAULT_SILENT_KEEPALIVE_SEC
+# 一致，可用通道配置 silent_keepalive_sec 覆盖（0 关闭）。
+ZHANLU_SILENT_KEEPALIVE_DEFAULT = 60.0
 
 LLM_POOL_CHUNK_ID = "chatcmpl-"  # 统一前缀（实际 id 由各通道/网关生成）
 REASONING_DIAG_PATH = logs_dir() / "reasoning_diag.jsonl"
@@ -114,6 +132,391 @@ def _check_auth(request: Request):
 def _cors(r):
     r.headers["Access-Control-Allow-Origin"] = "*"
     return r
+
+
+# zhanlu 流式响应对外显示的 model 名。Trae 等客户端对「推理模型」才把
+# reasoning_content 渲染成可展开思考块，否则压成单行状态提示。伪装成常见
+# 推理名试探能否触发多行渲染。设为空串即回退为真实 attempt_model。
+# 仅影响 zhanlu 流式帧的显示字段，不改实际调用模型/token/其他通道。
+ZHANLU_THINKING_MODEL_NAME = "deepseek-reasoner"
+
+# 进度是否同时走正文通道的历史默认值。Trae 早期把 reasoning_content 压成单行，
+# 才需要正文区补一份多行显示；2026-12-15 起 Trae 认了推理模型名、思考可折叠，
+# 正文那份变成重复，故默认改为 False。实际以通道配置 progress_as_content 为准
+# （由 adapter 承载，管理页保存走热重载即时切换），这里只是 adapter 无该属性时的回退。
+ZHANLU_PROGRESS_AS_CONTENT = False
+# content 进度的包裹标记：适配器 _messages_to_parts 回传时据此剥离，避免污染 Kilo 上下文。
+PROGRESS_MARK_BEGIN = "<!--zl-progress-->"
+PROGRESS_MARK_END = "<!--/zl-progress-->"
+# 标记帧前后必须带换行：代码块结束符 ``` 与 HTML 注释都要独占一行，Markdown 才会
+# 正确闭合围栏、并把 <!--...--> 当注释隐藏。否则 ``` 紧贴标记 → 代码块不闭合 →
+# 后续标记/[完成]/下一段 ```text 全被吞进代码块（表现为"代码和文字混在一起"），
+# 段末文字紧贴标记还会让相邻两段黏成一行。
+PROGRESS_FRAME_PREFIX = "\n" + PROGRESS_MARK_BEGIN + "\n\n"
+PROGRESS_FRAME_SUFFIX = "\n\n" + PROGRESS_MARK_END + "\n"
+
+
+def _zhanlu_display_model(real_model):
+    return ZHANLU_THINKING_MODEL_NAME or real_model
+
+
+def _zhanlu_filter_chunks(result, drop_reasoning, usage_seen, completion_parts,
+                          reasoning_parts, display_model=None, stream_id=None):
+    """重组 zhanlu 结果 chunk：drop_reasoning 时剔除 reasoning 帧（实时进度已推过），
+    保留 content / usage / [DONE] / 注释帧；同时累计 token 与正文/思考用于统计。
+    半帧留在 buf 等下一个 chunk，不提前 yield。
+    display_model 非空时替换每帧的 model 字段（伪装推理名用）。
+    stream_id 非空时替换每帧的 id，使进度帧与结果帧共享同一 id
+    （Trae 按 id 分组渲染思考块，id 不同会被当不同消息互相覆盖）。
+    """
+    buf = b""
+    for chunk in result:
+        buf += chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+        out = bytearray()
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            text = line.strip()
+            if not text.startswith(b"data:") or text == b"data: [DONE]":
+                out += line + b"\n"
+                continue
+            payload = text[5:].strip()
+            if not payload:
+                out += line + b"\n"
+                continue
+            try:
+                obj = json.loads(payload)
+            except Exception:  # noqa: BLE001
+                out += line + b"\n"
+                continue
+            u = obj.get("usage") or {}
+            if u.get("prompt_tokens") is not None:
+                usage_seen["prompt_tokens"] = u["prompt_tokens"]
+            if u.get("completion_tokens") is not None:
+                usage_seen["completion_tokens"] = u["completion_tokens"]
+            skip = False
+            for choice in obj.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    completion_parts.append(delta["content"])
+                if isinstance(delta.get("reasoning_content"), str):
+                    reasoning_parts.append(delta["reasoning_content"])
+                    if drop_reasoning:
+                        skip = True
+            if not skip:
+                changed = False
+                if display_model and obj.get("model") != display_model:
+                    obj["model"] = display_model
+                    changed = True
+                if stream_id and obj.get("id") != stream_id:
+                    obj["id"] = stream_id
+                    changed = True
+                if changed:
+                    line = ("data: " + json.dumps(obj, ensure_ascii=False)).encode("utf-8")
+                out += line + b"\n"
+        if out:
+            yield bytes(out)
+
+
+def _format_progress(text):
+    """规范化一段进度文本的换行，供正文通道整段发送（不再按 24 字切片）。
+
+    历史上按 24 字切片是为 Trae 的 reasoning_content 渲染设计的：连续的多个小
+    delta 才会被渲染成可展开的多行思考块，单个大 delta 会被压成一行状态提示。
+    现在进度正文改走 delta.content，Trae 对正文按 Markdown 把连续 delta 拼接后
+    统一渲染，切片不再有收益，只徒增 SSE 帧数，故去掉——整段一帧发完。
+
+    保留的是换行规范化本身（与切片无关的独立需求）：
+    - 块外单换行 → \n\n（Markdown 硬换行，保证正文真的断行）；
+    - ```text 代码块内保持单换行——块内 \n\n 会被 Markdown 渲染成空行，
+      让命令输出看起来支离破碎。
+    返回规范化后的整段字符串（不再是 list）。
+    """
+    import re as _re
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    # 代码块整体保护：块内原样，块外单换行 → Markdown 硬换行。
+    # 围栏长度自适应且成对匹配：zhanlu_progress.block() 会用比内容更长的围栏
+    # （应对输出里自带的 ```mermaid 等嵌套块）。行首开围栏 (^`{3,}) 捕获长度，
+    # 行首闭围栏 ^\2 用反向引用匹配同长度，避免内层短围栏把块提前闭合、
+    # 也避免把 reasoning 里行间的反引号误判成围栏。
+    parts = _re.split(r"(^(`{3,})[^\n]*\n.*?^\2[ \t]*$)", s,
+                      flags=_re.S | _re.M)
+    # split 结果（2 个捕获组）形如 [块外, 整块, 开围栏, 块外, 整块, 开围栏, ...]
+    # 每 3 位一组：i%3==0 块外文本、i%3==1 完整代码块、i%3==2 开围栏（丢弃）。
+    out = []
+    for i, p in enumerate(parts):
+        if i % 3 == 0:
+            out.append(_re.sub(r"(?<!\n)\n(?!\n)", "\n\n", p))
+        elif i % 3 == 1:
+            out.append(p)  # 完整代码块，原样保留内部换行
+    return "".join(out)
+
+
+async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
+                                        cid, resolved, virtual_headers, body,
+                                        t0, pool, key, is_virtual, log_recent):
+    """zhanlu(Kilo) 长任务的流式保活转发（仅此通道使用，其他通道走原路径）。
+
+    Kilo 的 /session/{id}/message 一次性返回完整 JSON：agent 执行数分钟期间链路
+    上一个字节都没有，Trae 客户端读超时约 90s 会先断开报 4028。这里把 chat 丢到
+    后台 task，等待期间每 ZHANLU_HEARTBEAT_INTERVAL 秒发一帧 SSE 注释（`: ping`，
+    不是 data: 帧，OpenAI 客户端忽略、不进对话历史、不计 token），socket 有字节
+    即可重置客户端读超时。
+
+    实时进度：仅 zhanlu 通道，等待期间轮询会话库(~/.local/share/zhanlu/zhanlu.db)，
+    把 agent 的思考(reasoning)与执行(tool)增量转成 delta.reasoning_content 帧推送，
+    让 Trae 边跑边看到进度，不再全程静默。只读、按 session 隔离、失败优雅降级。
+    若实时进度推送过 reasoning，最终结果里的 reasoning 帧会跳过以免重复。
+
+    静默保活（方案 B）：以上进度帧都是「有效 data: 事件」，会重置 Trae 云端约
+    300s 的无进展看门狗；但 zhanlu 的 tool part 在 Start-Sleep 之类的长静默期间
+    不更新，poll 无内容，整条流只剩 : ping 注释帧，看门狗不认，到点会原样重放
+    整条请求（实测 2026-12-15 11:27:34 / 11:32:50 两次）。因此静默超过
+    silent_keepalive_sec（默认 60s，0 关闭）时补一帧带 <!--zl-progress--> 标记的
+    有效 data: 帧，文本被 fingerprint()/_strip_progress() 剥离，不污染上下文与指纹。
+
+    局限：流式响应一旦 begin 就无法再降级换通道；chat 失败在流内发 error 帧 +
+    [DONE]，不改 HTTP 状态。功能/统计与正常流式分支等价。
+    """
+    # 进度读取器：sid 由 chat 的 on_session 回调在 session 建好后填入。
+    # 只有 zhanlu 适配器会触发该回调；非 zhanlu 不会进这个函数。
+    progress = [None]  # 用容器，回调闭包可写
+    # session id 留一份给 finally：客户端提前断开时据此 abort 服务端的 agent 任务，
+    # 否则旧任务会继续跑，与用户重试的新命令并行（实测 abort 可中断 agent 循环）。
+    session_id = [None]  # 用容器，回调闭包可写
+    # 整条流统一 id：进度帧与结果帧必须共用，否则 Trae 按 id 分组时
+    # 每帧被当成不同消息、互相覆盖，思考过程始终只显示一行。
+    stream_id = "chatcmpl-" + uuid.uuid4().hex[:12]
+    # 双通道开关按当次请求的 adapter 读取：热重载重建池子后新 adapter 带新值，
+    # 管理页保存即刻生效，无需重启进程。
+    progress_as_content = bool(getattr(
+        adapter, "progress_as_content", ZHANLU_PROGRESS_AS_CONTENT))
+
+    def _on_session(sid):
+        session_id[0] = sid
+        log.info("zhanlu stream session: stream_id=%s sid=%s", stream_id, sid)
+        try:
+            progress[0] = ZhanluProgress(sid)
+        except Exception:  # noqa: BLE001
+            progress[0] = None
+
+    def _progress_frame(text):
+        obj = {
+            "id": stream_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": _zhanlu_display_model(attempt_model),
+            "choices": [{"index": 0, "delta": {"reasoning_content": text},
+                         "finish_reason": None}],
+        }
+        return ("data: %s\n\n" % json.dumps(obj, ensure_ascii=False)).encode("utf-8")
+
+    def _progress_content_frame(text):
+        """进度走正文通道：Trae 正文区按 Markdown 多行渲染，看得到完整思考/执行过程。
+        文本带专用标记包裹，适配器回传历史时剥离，不喂给 Kilo 污染上下文。"""
+        obj = {
+            "id": stream_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": _zhanlu_display_model(attempt_model),
+            "choices": [{"index": 0, "delta": {"content": text},
+                         "finish_reason": None}],
+        }
+        return ("data: %s\n\n" % json.dumps(obj, ensure_ascii=False)).encode("utf-8")
+
+    def _keepalive_content_frame(silent_sec, elapsed):
+        """静默期补一帧有效 data: 事件，重置 Trae 云端约 300s 的无进展看门狗。
+
+        文本包在 <!--zl-progress--> 标记块内：fingerprint() 与 _strip_progress()
+        都会剥离，不污染对话指纹、不喂给 Kilo；Trae 正文区只多一段真实进度说明。
+        只走 content 单通道，不设 pushed_reasoning，不影响最终 reasoning 去重。
+        """
+        text = (PROGRESS_FRAME_PREFIX
+                + "[进度] 任务仍在运行，已静默 %.0f 秒、累计 %.0f 秒；"
+                  "等待下一次执行事件（静默保活）。\n" % (silent_sec, elapsed)
+                + PROGRESS_FRAME_SUFFIX)
+        return _progress_content_frame(text)
+
+    def _emit_progress(text):
+        """推 reasoning_content；progress_as_content 开启时再补一路 content。"""
+        yield _progress_frame(text)
+        if progress_as_content:
+            # 正文整段一帧发完（Trae 按 Markdown 拼接渲染，切片无收益只增帧）。
+            # 首尾标记帧带换行隔离：围栏与注释独占行，避免代码块吞掉标记/黏行。
+            yield _progress_content_frame(PROGRESS_FRAME_PREFIX)
+            yield _progress_content_frame(_format_progress(text))
+            yield _progress_content_frame(PROGRESS_FRAME_SUFFIX)
+
+    chat_task = asyncio.ensure_future(
+        run_in_threadpool(adapter.chat, attempt_body, stream=True,
+                          on_session=_on_session))
+
+    async def gen():
+        usage_seen = {"prompt_tokens": 0, "completion_tokens": 0}
+        completion_parts = []
+        reasoning_parts = []
+        recorded = [False]
+        usage = {}
+        pushed_reasoning = [False]  # 实时进度是否已推过 reasoning（用于结果去重）
+        # 静默保活间隔：0 关闭（只发 : ping）；adapter 未带该属性时用默认值。
+        keepalive_sec = float(getattr(
+            adapter, "silent_keepalive_sec", ZHANLU_SILENT_KEEPALIVE_DEFAULT))
+        last_data = time.time()       # 上一次推出「有效 data: 帧」的时刻
+        try:
+            # 等待 chat：未完成时定时发心跳；asyncio.wait 不会抛 task 内部异常。
+            # 每轮先 poll 会话库把新进度转成 reasoning_content 帧推给客户端。
+            while not chat_task.done():
+                done, _ = await asyncio.wait(
+                    {chat_task}, timeout=ZHANLU_HEARTBEAT_INTERVAL)
+                now = time.time()
+                emitted = False
+                pr = progress[0]
+                if pr is not None:
+                    try:
+                        for text in pr.poll():
+                            pushed_reasoning[0] = True
+                            for frame_ in _emit_progress(text):
+                                yield frame_
+                                emitted = True
+                    except Exception:  # noqa: BLE001 - 进度推送失败不影响主链路
+                        pass
+                if emitted:
+                    last_data = now
+                elif (keepalive_sec > 0 and not done
+                      and now - last_data >= keepalive_sec):
+                    yield _keepalive_content_frame(now - last_data, now - t0)
+                    log.info("zhanlu silent keepalive: stream_id=%s sid=%s "
+                             "silent=%.1fs elapsed=%.1fs",
+                             stream_id, session_id[0], now - last_data, now - t0)
+                    last_data = now
+                if not done:
+                    yield ZHANLU_HEARTBEAT_FRAME
+            try:
+                result, out_model, usage = chat_task.result()
+            except UpstreamError as exc:
+                adapter.record(False, error=exc.message, latency=time.time() - t0)
+                pool.record_failure(adapter, exc)
+                _diag_chain_fail(cid, attempt_model, exc.kind, exc.message,
+                                 time.time() - t0, False, [cid], resolved)
+                log_recent(cid, False, error=exc.message,
+                           latency=time.time() - t0, resolved=resolved)
+                recorded[0] = True
+                err = {"error": {"message": exc.message, "type": exc.kind}}
+                if resolved:
+                    err["error"]["resolved"] = resolved
+                yield ("data: %s\n\n" % json.dumps(err, ensure_ascii=False)).encode("utf-8")
+                yield b"data: [DONE]\n\n"
+                return
+            except Exception as exc:  # noqa: BLE001
+                adapter.record(False, error="%r" % exc, latency=time.time() - t0)
+                pool.record_failure(adapter, UpstreamError("upstream_unavailable", "%r" % exc))
+                _diag_chain_fail(cid, attempt_model, "upstream_unavailable",
+                                 "%r" % exc, time.time() - t0, False, [cid], resolved)
+                log_recent(cid, False, error="%r" % exc,
+                           latency=time.time() - t0, resolved=resolved)
+                recorded[0] = True
+                err = {"error": {"message": "%r" % exc, "type": "upstream_unavailable"}}
+                yield ("data: %s\n\n" % json.dumps(err, ensure_ascii=False)).encode("utf-8")
+                yield b"data: [DONE]\n\n"
+                return
+            # 成功：熔断复位 + 会话亲和（与正常流式分支同口径）
+            pool.record_success(adapter)
+            pool.pin_key(key, (attempt_model, cid) if is_virtual else cid)
+            latency = time.time() - t0
+            # 最终 poll：把任务收尾前最后一批进度补齐（thinking/tool 完成态）。
+            pr = progress[0]
+            if pr is not None:
+                try:
+                    for text in pr.poll():
+                        pushed_reasoning[0] = True
+                        for frame_ in _emit_progress(text):
+                            yield frame_
+                except Exception:  # noqa: BLE001
+                    pass
+            usage_seen["prompt_tokens"] = usage.get("prompt_tokens") or 0
+            usage_seen["completion_tokens"] = usage.get("completion_tokens") or 0
+            # 若实时进度推过思考，剔除结果里重复的 reasoning 帧；统计口径不变。
+            for out_chunk in _zhanlu_filter_chunks(
+                    result, pushed_reasoning[0], usage_seen,
+                    completion_parts, reasoning_parts,
+                    display_model=_zhanlu_display_model(attempt_model),
+                    stream_id=stream_id):
+                yield out_chunk
+        finally:
+            # 关闭进度读取器的只读连接。
+            if progress[0] is not None:
+                try:
+                    progress[0].close()
+                except Exception:  # noqa: BLE001
+                    pass
+            # 客户端提前断开时取消后台 task，避免 asyncio task 泄漏。
+            # 诊断日志：只有 SSE 生成器真的被 Starlette 关闭（客户端 TCP 断开）
+            # 才会走这里；Trae 点"结束对话"但没关 HTTP 连接时不会进 finally。
+            if not chat_task.done():
+                log.info(
+                    "zhanlu SSE disconnect: stream_id=%s sid=%s model=%s elapsed=%.1fs"
+                    " -> cancel chat + abort",
+                    stream_id, session_id[0], attempt_model, time.time() - t0)
+                chat_task.cancel()
+                # 仅取消 asyncio 包装不够：线程池里的 adapter.chat 仍在等 zl.exe，
+                # Kilo 已下发的命令会继续跑，与用户重试的新命令并行。用 sid 调
+                # zl 的 abort 端点真正中断 agent 循环（5s 短超时，异常已吞）。
+                # 同步调用放在 finally 尾，abort 不影响本链路已产出的帧与统计。
+                if session_id[0] and hasattr(adapter, "abort_session"):
+                    try:
+                        abort_ok = adapter.abort_session(session_id[0])
+                        log.info("zhanlu abort called: sid=%s ok=%s",
+                                 session_id[0], abort_ok)
+                    except Exception as exc:  # noqa: BLE001 - abort 失败不影响主链路
+                        log.warning("zhanlu abort exception: sid=%s err=%r",
+                                    session_id[0], exc)
+                else:
+                    log.warning("zhanlu abort skipped: sid=%s has_method=%s",
+                                session_id[0], hasattr(adapter, "abort_session"))
+            if not recorded[0]:
+                estimated = False
+                if (not usage_seen["prompt_tokens"]
+                        and not usage_seen["completion_tokens"]):
+                    try:
+                        prompt_src = [body.get("messages") or []]
+                        if body.get("tools"):
+                            prompt_src.append(body["tools"])
+                        usage_seen["prompt_tokens"] = estimate_tokens(
+                            json.dumps(prompt_src, ensure_ascii=False))
+                        usage_seen["completion_tokens"] = estimate_tokens(
+                            "".join(completion_parts))
+                        estimated = True
+                    except Exception:
+                        pass
+                adapter.record(True, latency=time.time() - t0,
+                               prompt_tokens=usage_seen["prompt_tokens"],
+                               completion_tokens=usage_seen["completion_tokens"])
+                log_recent(cid, True,
+                           prompt=usage_seen["prompt_tokens"],
+                           completion=usage_seen["completion_tokens"],
+                           latency=time.time() - t0, resolved=resolved,
+                           estimated=estimated,
+                           msg_id=usage.get("_msg_id") or "")
+                try:
+                    rc_trace.record(RC_TRACE_PATH, {
+                        "phase": "out", "ts": time.time(),
+                        "time": time.strftime("%H:%M:%S"),
+                        "fp": rc_trace.fingerprint("".join(completion_parts)),
+                        "rc_len": sum(len(x) for x in reasoning_parts),
+                        "resolved": str(resolved or "")[:120],
+                    })
+                except Exception:  # noqa: BLE001
+                    pass
+                recorded[0] = True
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "X-Bridge-Source": cid,
+        "X-Bridge-Via": "zhanlu-heartbeat",
+        "Access-Control-Allow-Origin": "*",
+    }
+    headers.update(virtual_headers)
+    return StreamingResponse(gen(), media_type="text/event-stream", headers=headers)
 
 
 # ---------------------------------------------------------------- 健康
@@ -523,6 +926,7 @@ async def chat_completions(request: Request):
 
     # 在链上逐个尝试（带熔断记录 / 降级）
     attempted = []
+    transient_failed = set()   # 瞬态超时过的通道：同通道换模型重试无意义，跳过
     last_err = None
     last_resolved = ""
     resolved = ""  # 保证 _log_recent 在循环外调用时也能取到值
@@ -537,6 +941,16 @@ async def chat_completions(request: Request):
         if resolved:
             virtual_headers["X-Bridge-Resolved-Model"] = resolved
             last_resolved = resolved
+        # 瞬态超时（上游卡死）后同一通道的其余模型候选不再逐个等 timeout：
+        # zl.exe serve 卡死是通道级故障，换 modelID 只是再干等一个 90s（诊断已
+        # 证实 glm-5.3 / v4.1-flash / glm-5.3-flash 接连卡满，合计 270s， Trae
+        # 客户端早超时断开）。跳过但记一条 trace，便于观察。
+        if cid in transient_failed:
+            attempted.append(cid)
+            _diag_chain_fail(cid, attempt_model, "transient_skip",
+                             "通道 %s 上一模型刚超时，跳过同通道其余候选" % cid,
+                             0.0, True, attempted, resolved)
+            continue
         # 人工指定通道（pool_channel）绕过熔断判断：运维显式选择，可用于探测恢复
         if not forced and not pool.breaker_allow(cid):
             attempted.append(cid)
@@ -546,6 +960,13 @@ async def chat_completions(request: Request):
             continue
         attempted.append(cid)
         t0 = time.time()
+        # zhanlu(Kilo) 长任务保活：只此通道 + 流式请求启用。Kilo 一次性返回完整
+        # JSON，agent 执行期间链路静默会让 Trae 约 90s 读超时先断开（4028）。
+        # 心跳帧为 SSE 注释，不污染正文/token 统计；其他通道完全走下面的原路径。
+        if stream and getattr(adapter, "kind", "") == "zhanlu":
+            return await _zhanlu_stream_with_heartbeat(
+                adapter, attempt_body, attempt_model, cid, resolved,
+                virtual_headers, body, t0, pool, key, is_virtual, _log_recent)
         try:
             # 适配器全是同步 requests 调用：放进线程池，避免多个 agent 并发时
             # 阻塞事件循环（否则 /admin、/healthz 会被一个慢上游卡住）。
@@ -682,6 +1103,9 @@ async def chat_completions(request: Request):
             adapter.record(False, error=exc.message, latency=time.time() - t0)
             last_err = exc.message
             should_switch = pool.record_failure(adapter, exc)
+            # 瞬态超时：记下通道，后续同通道的模型候选直接跳过，避免串行干等。
+            if getattr(exc, "no_breaker", False):
+                transient_failed.add(cid)
             _diag_chain_fail(cid, attempt_model, exc.kind, exc.message,
                              time.time() - t0, should_switch, attempted, resolved)
             if not should_switch:

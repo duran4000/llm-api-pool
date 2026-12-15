@@ -52,8 +52,10 @@ def test_model_probe_zhanlu_registered():
     out, note, err = model_probe.probe_zhanlu({"kind": "zhanlu", "id": "zhanlu"})
     assert not err, err
     ids = {m["id"] for m in out}
-    assert "zhanlu-deepseek-v4.1-flash" in ids
-    assert "zhanlu-qwen3.6-35b-a3b" in ids
+    # 2026-12-15 起与其他供应商一致：探测清单报裸名，对外由 @zhanlu 限定
+    assert "deepseek-v4.1-flash" in ids
+    assert "qwen3.6-35b-a3b" in ids
+    assert not any(i.startswith("zhanlu") for i in ids), ids
     assert len(out) >= 5
     print("OK zhanlu probe registered, models=", len(out))
 
