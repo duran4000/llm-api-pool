@@ -121,7 +121,7 @@ class _FakeAdapter:
     def record(self, ok, **kw):
         self.recorded.append((ok, kw))
 
-    def chat(self, body, stream, on_session=None):
+    def chat(self, body, stream, on_session=None, origin=None):
         if self.sid and on_session:
             on_session(self.sid)
         time.sleep(self.delay)

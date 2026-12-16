@@ -214,6 +214,21 @@
 
     <div class="grid" id="stat-cards"></div>
 
+    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>后台任务 <span style="color:var(--muted);font-weight:400;font-size:12px">（Zhanlu 未结束的会话 · 随总览 3 秒刷新 · 标题为请求内任务摘要，非客户端会话名）</span></span>
+      <span id="zl-active-count" class="badge info" style="margin-left:auto">加载中...</span>
+    </div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <table>
+        <thead><tr>
+          <th>会话 ID</th><th>来源客户端</th>
+          <th title="从请求的首条用户消息提取的摘要；OpenAI 兼容接口不传官方会话标题，下方小字是工作目录与模型">会话标题 / 任务摘要</th>
+          <th>供应商</th><th>已运行</th><th>请求规模</th><th>状态</th><th>操作</th>
+        </tr></thead>
+        <tbody id="zl-active-body"><tr><td colspan="8" class="empty">加载中...</td></tr></tbody>
+      </table>
+    </div>
+
     <div class="section-title">模型资源池 <span style="color:var(--muted);font-weight:400;font-size:12px">（/v1/models 的白名单）</span></div>
     <div class="card" style="padding:0;overflow:hidden">
       <table class="overview-table">
@@ -656,6 +671,7 @@
             <option value="official">official（官方 API）</option>
             <option value="mobilework">mobilework（本地代理）</option>
             <option value="zhanlu">zhanlu（Zhanlu 本地 CLI）</option>
+            <option value="zhanlu1">zhanlu1（Zhanlu 直连 · 实验）</option>
           </select>
         </div>
         <div class="field">
@@ -788,6 +804,11 @@
             <input type="number" id="in-zl-silent-keepalive" min="0" step="1" placeholder="60">
             <div class="hint">静默每 N 秒补一帧有效 data:，避开 Trae 云端约 300s 看门狗；0 关闭。</div>
           </div>
+          <div class="field">
+            <label>打字机速率(字/秒)</label>
+            <input type="number" id="in-zl-typewriter-cps" min="0" step="5" placeholder="45">
+            <div class="hint">最终结果按该速率逐字推送；0 关闭。只改本地帧节奏，内容、token 不变，长答案自动加速以约 12 秒播完。</div>
+          </div>
           <div class="field switch">
             <input type="checkbox" id="in-zl-auto-abort" checked> 停止后继续时清理旧任务
             <div class="hint">按历史指纹严格匹配，唯一候选才 abort，不误杀其他对话。</div>
@@ -801,7 +822,20 @@
             <div class="hint">默认关：进度只走 reasoning_content（Trae 可折叠）。打开后正文重复一份，标记文本回传时会被剥离。</div>
           </div>
         </div>
-        <div class="hint">通过 zl serve 转发，复用已登录态。默认 5 个模型（deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 / glm-5.3-flash / qwen3.6-35b-a3b），由资源池以 模型名@zhanlu 暴露；模型表沿用已保存配置。</div>
+        <div class="hint">通过 zl serve 转发，复用已登录态。默认 5 个模型（deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 / glm-5.3-flash / qwen3.6-35b-a3b），由资源池以 模型名@zhanlu-kilo 暴露；模型表沿用已保存配置。</div>
+      </div>
+
+      <!-- zhanlu1 专属（直连实验通道） -->
+      <div id="kind-zhanlu1" style="display:none">
+        <div class="section-title">Zhanlu 直连（实验）</div>
+        <div class="fields-2">
+          <div class="field">
+            <label>模型网关地址</label>
+            <input type="text" id="in-z1-gateway" placeholder="https://ecloud.10086.cn/api/query/aigateway">
+            <div class="hint">留空用默认网关。实际地址以本机登录凭据解出的 gateways 为准。</div>
+          </div>
+        </div>
+        <div class="hint" style="color:#b91c1c">实验通道：用本机登录态自签 DPoP 直连上游，绕过官方 agent 中间层，响应是标准 OpenAI 流（不再有后台任务/进度/保活那一套）。风险：① 可能违反服务条款、有封号风险；② refreshToken 会轮换，必须只启用本通道、停用 zhanlu-kilo 与官方客户端作冷备份，勿并发。刷新后的 token 只存本地 .direct-token.json，不改写官方凭据文件。凭证只在内存使用，不进日志。</div>
       </div>
 
       <div class="btn-row">
@@ -900,7 +934,7 @@ let modelPoolDraft = null;   // 资源池草稿：[{id, providers:[cid], enabled
 let providerRuntime = {};    // 供应商实时状态：{cid: {state, detail, enabled, reachable}}
 let autoRouterDraft = null;  // 虚拟 auto 模型草稿
 let probeResults = [];       // 最近一次模型检测结果
-const PROTECTED_KINDS = ["web", "mobilework", "zhanlu"];  // 可改名，不可删除/改类型
+const PROTECTED_KINDS = ["web", "mobilework", "zhanlu", "zhanlu1"];  // 可改名，不可删除/改类型
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g,
@@ -1227,7 +1261,7 @@ function fmtDuration(sec) {
   return Math.floor(sec/86400) + " 天 " + Math.floor((sec%86400)/3600) + " 小时";
 }
 
-const KIND_LABEL = {web:"web 网页桥接", official:"official 官方", mobilework:"mobilework 本地", zhanlu:"zhanlu 本地 CLI"};
+const KIND_LABEL = {web:"web 网页桥接", official:"official 官方", mobilework:"mobilework 本地", zhanlu:"zhanlu 本地 CLI", zhanlu1:"zhanlu1 直连"};
 
 // ==================== 模型级可用性 ====================
 
@@ -1388,6 +1422,52 @@ function renderTokenByModel(rows, grandTotal, colorMap) {
       <td style="color:var(--muted);font-size:12px">${time_(r.first_at)} ~ ${time_(r.last_at)}</td>
     </tr>`;
   }).join("");
+}
+
+// ==================== 未结束的 zhanlu 后台会话 ====================
+// 数据源：/admin/api/overview 的 zhanlu_sessions（进程内 ACTIVE_SESSIONS 登记表）。
+// 只展示 sid/来源进程/短摘要/工作目录/模型等元信息，不把请求正文带到管理页。
+function renderZhanluSessions(list) {
+  const rows = list || [];
+  const cnt = $("zl-active-count");
+  cnt.textContent = rows.length ? rows.length + " 个运行中" : "无运行中任务";
+  cnt.className = "badge " + (rows.length ? "warn" : "ok");
+  $("zl-active-body").innerHTML = rows.length ? rows.map(s =>
+    `<tr>
+      <td class="mono" title="${esc(s.sid)}">${esc(s.sid)}</td>
+      <td>${esc(s.caller || "-")}</td>
+      <td style="max-width:360px;word-break:break-all" title="${esc(s.title || "")}">
+        ${esc(s.title || "（未取到标题）")}
+        ${s.workspace ? `<div style="color:var(--muted);font-size:12px">目录 ${esc(s.workspace)}</div>` : ""}
+        ${s.model ? `<div style="color:var(--muted);font-size:12px">模型 ${esc(s.model)}</div>` : ""}
+      </td>
+      <td>${providerBadge("zhanlu")}</td>
+      <td>${esc(fmtDuration(Math.floor(Number(s.age_sec) || 0)))}</td>
+      <td>${Number(s.chars || 0).toLocaleString()} 字符</td>
+      <td><span class="badge warn">运行中</span></td>
+      <td><button class="btn-danger btn-sm" data-sid="${esc(s.sid)}"
+                  onclick="abortZhanluSession(this)">结束任务</button></td>
+    </tr>`).join("")
+    : '<tr><td colspan="8" class="empty">当前没有未结束的后台任务</td></tr>';
+}
+
+async function abortZhanluSession(btn) {
+  const sid = btn.dataset.sid;
+  if (!sid) return;
+  if (!await askConfirm("确定结束这个后台任务吗？\n\n会话：" + sid
+      + "\n\n会调用 zl serve 的 /abort 中断 agent 循环与在途工具调用；"
+      + "只影响这一个会话，不会波及其他会话，token 统计与请求历史不变。",
+      {title: "结束后台任务", okText: "结束任务", danger: true})) return;
+  btn.disabled = true;
+  btn.textContent = "结束中...";
+  try {
+    const r = await api("/admin/api/zhanlu/sessions/" + encodeURIComponent(sid) + "/abort",
+      {method: "POST"});
+    toast(r.ok ? "已结束后台任务 " + sid : "结束失败：" + (r.error || "abort 未成功"), !r.ok);
+  } catch (e) {
+    toast("结束失败：" + e.message, true);
+  }
+  await loadOverview();
 }
 
 async function loadOverview() {
@@ -1570,6 +1650,7 @@ async function loadOverview() {
     }).join("");
     $("ch-table").querySelector("tbody").innerHTML = rows || '<tr><td colspan="11" class="empty">暂无供应商</td></tr>';
 
+    renderZhanluSessions(d.zhanlu_sessions);
     renderRecent(d.recent);
 
     $("lastUpdated").textContent = "更新于 " + new Date().toLocaleTimeString();
@@ -1897,6 +1978,9 @@ function editChannel(cid) {
     $("in-zl-dedupe-replay").checked = c.dedupe_replay !== false;
     $("in-zl-progress-as-content").checked = c.progress_as_content === true;
     $("in-zl-silent-keepalive").value = c.silent_keepalive_sec ?? 60;
+    $("in-zl-typewriter-cps").value = c.typewriter_cps ?? 45;
+  } else if (c.kind === "zhanlu1") {
+    $("in-z1-gateway").value = c.gateway || "";
   }
   $("ch-edit-msg").textContent = "";
   $("ch-editor").scrollIntoView({behavior: "smooth"});
@@ -1931,13 +2015,15 @@ function cancelEdit() {
 
 function kindChanged() {
   const k = $("in-kind").value;
-  ["web", "official", "mobilework", "zhanlu"].forEach(t => {
-    $("kind-" + t).style.display = (t === k) ? "" : "none";
+  ["web", "official", "mobilework", "zhanlu", "zhanlu1"].forEach(t => {
+    const el = $("kind-" + t);
+    if (el) el.style.display = (t === k) ? "" : "none";
   });
   if (k === "web" && $("in-timeout").value === "") $("in-timeout").value = 180;
   if (k === "official" && $("in-timeout").value === "") $("in-timeout").value = 120;
   if (k === "mobilework" && $("in-timeout").value === "") $("in-timeout").value = 600;
   if (k === "zhanlu" && $("in-timeout").value === "") $("in-timeout").value = 600;
+  if (k === "zhanlu1" && $("in-timeout").value === "") $("in-timeout").value = 120;
   if (k === "official" && $("in-base-url").value === "") $("in-base-url").value = "https://api.deepseek.com/v1";
   if (k === "mobilework" && $("in-port-file").value === "") $("in-port-file").value = "~/.mobilework/model-proxy-port";
   if (k === "zhanlu") {
@@ -1997,7 +2083,12 @@ function collectChannel() {
     ch.progress_as_content = $("in-zl-progress-as-content").checked;
     ch.silent_keepalive_sec = parseFloat($("in-zl-silent-keepalive").value);
     if (!isFinite(ch.silent_keepalive_sec) || ch.silent_keepalive_sec < 0) ch.silent_keepalive_sec = 60;
+    ch.typewriter_cps = parseFloat($("in-zl-typewriter-cps").value);
+    if (!isFinite(ch.typewriter_cps) || ch.typewriter_cps < 0) ch.typewriter_cps = 45;
     // 模型表沿用已保存值；新通道使用默认 5 模型
+    if (old && old.models) ch.models = old.models;
+  } else if (kind === "zhanlu1") {
+    ch.gateway = $("in-z1-gateway").value.trim();
     if (old && old.models) ch.models = old.models;
   }
   return ch;

@@ -7,6 +7,7 @@ from base import Adapter
 from adapters.official import OfficialAdapter
 from adapters.mobilework import MobileWorkAdapter
 from adapters.zhanlu import ZhanluAdapter
+from adapters.zhanlu1 import Zhanlu1Adapter
 from adapters.web import WebAdapter
 
 log = logging.getLogger("pool.factory")
@@ -16,6 +17,7 @@ _ADAPTER_KINDS = {
     "official": OfficialAdapter,
     "mobilework": MobileWorkAdapter,
     "zhanlu": ZhanluAdapter,
+    "zhanlu1": Zhanlu1Adapter,
     # "openai": OpenAiCompatAdapter,  # 预留：任意 OpenAI 兼容端点
 }
 

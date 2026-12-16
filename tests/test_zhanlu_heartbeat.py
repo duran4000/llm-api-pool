@@ -97,7 +97,7 @@ class _FakeAdapter:
     def record(self, ok, **kw):
         self.recorded.append((ok, kw))
 
-    def chat(self, body, stream, on_session=None):
+    def chat(self, body, stream, on_session=None, origin=None):
         # 接受但不高调用 on_session：本测试专注心跳/转发，不引入真实进度读取。
         time.sleep(self.delay)
         if self.fail:
@@ -283,7 +283,7 @@ def _dual_channel_tests():
             return ["第一步思考内容\n第二步执行"] if self.n == 1 else []
 
     class _SessionAdapter(_FakeAdapter):
-        def chat(self, body, stream, on_session=None):
+        def chat(self, body, stream, on_session=None, origin=None):
             if on_session:
                 on_session("ses_fake")
             return super().chat(body, stream, on_session=None)

@@ -306,9 +306,9 @@ class SpyRegistry(zs.SessionRegistry):
         super().__init__()
         self.events = events
 
-    def register(self, sid, fp, abort):
+    def register(self, sid, fp, abort, meta=None):
         self.events.append("register:" + sid)
-        return super().register(sid, fp, abort)
+        return super().register(sid, fp, abort, meta)
 
     def finish(self, sid):
         self.events.append("finish:" + sid)
@@ -503,21 +503,30 @@ def test_replay_dedupe():
         check("H8 不登记也不注销", not any(
             e.startswith(("register:", "finish:", "discard:")) for e in events), events)
         check("H9 绝不 abort 已有会话", killed == [] and "abort:" not in str(events))
-        check("H10 返回空终态 + usage 全 0",
-              result["choices"][0]["message"]["content"] == ""
+        # 2026-12-16：空 content 被 Trae 判 3003 empty stream 反复重试，改为
+        # 带 zl-progress 标记的非空提示（下一轮回传时剥离，usage 仍全 0）。
+        _dedup_text = result["choices"][0]["message"]["content"]
+        check("H10 返回非空提示终态 + usage 全 0",
+              bool(_dedup_text.strip())
+              and "<!--zl-progress-->" in _dedup_text
               and result["choices"][0]["finish_reason"] == "stop"
-              and usage == {"prompt_tokens": 0, "completion_tokens": 0,
-                            "total_tokens": 0}, (result, usage))
+              and ZhanluAdapter._strip_progress(_dedup_text).strip() == ""
+              and usage["prompt_tokens"] == 0
+              and usage["completion_tokens"] == 0
+              and usage["total_tokens"] == 0
+              and usage.get("_dedup") is True, (result, usage))
         check("H11 原活跃会话仍在表里",
               reg2.snapshot() == [("sid_running", len(fp))], reg2.snapshot())
 
-        # H12 流式路径同样返回空终态帧（走 _sse_chunks，不依赖上游）
+        # H12 流式路径同样返回非空提示终态帧（走 _sse_chunks，不依赖上游）
         stream_result, _, usage_s = a.chat(body, stream=True)
         frames = list(stream_result)
-        check("H12 流式空终态含 stop 与 [DONE]",
+        check("H12 流式非空提示含 stop 与 [DONE]",
               any(b'"finish_reason": "stop"' in f for f in frames)
               and b"data: [DONE]\n\n" in frames
-              and usage_s["total_tokens"] == 0, frames)
+              and any(b"zl-progress" in f for f in frames)
+              and usage_s["total_tokens"] == 0
+              and usage_s.get("_dedup") is True, frames)
     finally:
         zhanlu._diag_message = orig_diag
         zhanlu.ACTIVE_SESSIONS = orig

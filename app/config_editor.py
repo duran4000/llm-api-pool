@@ -16,12 +16,12 @@ import shutil
 import tempfile
 from pathlib import Path
 
-CHANNEL_KINDS = ("web", "official", "mobilework", "zhanlu")
+CHANNEL_KINDS = ("web", "official", "mobilework", "zhanlu", "zhanlu1")
 # 内置通道：允许改名（id / name），但不允许删除或更换类型。
 # 按 kind 判定而非固定 id，改名后保护依然生效。
 # 2026-12-15 加入 zhanlu：与 mobilework 同属本地 CLI 内置接入，删掉后
 # 管理页无法重建（zl_path/agent/variant 等专属字段没有新增通道入口）。
-PROTECTED_KINDS = ("web", "mobilework", "zhanlu")
+PROTECTED_KINDS = ("web", "mobilework", "zhanlu", "zhanlu1")
 KIND_LABEL = {"web": "DeepSeek 网页桥接", "official": "官方 API",
               "mobilework": "MobileWork 本地代理", "zhanlu": "Zhanlu 本地 CLI"}
 # 资源池模型能力。text 是所有 chat 模型的基础能力，其余靠实测或显式配置。
@@ -40,7 +40,7 @@ from quiet_gate import normalize_config as normalize_quiet  # noqa: E402
 _MASK_CHAR = "…"
 
 # 每类通道的默认超时（秒）
-_DEFAULT_TIMEOUT = {"web": 180.0, "official": 120.0, "mobilework": 600.0, "zhanlu": 90.0}
+_DEFAULT_TIMEOUT = {"web": 180.0, "official": 120.0, "mobilework": 600.0, "zhanlu": 90.0, "zhanlu1": 120.0}
 
 
 def _coerce_int(value, default, name, errors, minimum=None):
@@ -208,6 +208,19 @@ def _validate_channel(ch, errors, warnings, old_cfg=None):
         # 避免同一段进度在正文重复出现；需要旧的多行正文显示时切回 true。
         item["progress_as_content"] = _coerce_bool(
             ch.get("progress_as_content", False), default=False)
+        # 打字机速率（字/秒，0 关闭）：只改本地 SSE 分帧节奏，不改内容/token。
+        # 与 ZhanluAdapter.DEFAULT_TYPEWRITER_CPS 一致。
+        item["typewriter_cps"] = _coerce_float(
+            ch.get("typewriter_cps"), 45.0,
+            "%s.typewriter_cps" % name, errors, minimum=0)
+    elif kind == "zhanlu1":
+        # 直连通道：用本机已登录凭据自签 DPoP 直连 aigateway，标准 OpenAI 响应。
+        # 网关地址留空用默认；模型表沿用已保存配置，不在此处改。
+        if ch.get("gateway"):
+            item["gateway"] = str(ch.get("gateway")).strip().rstrip("/")
+        warnings.append(
+            "%s：直连通道会自签 DPoP 模拟官方客户端，可能违反服务条款；"
+            "请仅作为主用，勿与 zhanlu 通道/官方客户端并发（refreshToken 会互踢）。" % name)
     return item
 
 

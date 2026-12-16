@@ -251,9 +251,34 @@ def _format_progress(text):
     return "".join(out)
 
 
+def _is_zhanlu_text_frame(chunk):
+    """结果帧是否带非空 content / reasoning_content（打字机只在这类帧后延迟）。
+
+    role 帧的 content 为空、usage / stop / [DONE] 帧无 delta，都不该拖节奏。
+    进度帧与静默保活帧由 gen 直接 yield，不经过这里，故标记与 Markdown
+    围栏不会被切片或延迟影响。
+    """
+    try:
+        line = chunk.decode("utf-8").strip()
+    except Exception:  # noqa: BLE001
+        return False
+    if not line.startswith("data:") or line == "data: [DONE]":
+        return False
+    try:
+        obj = json.loads(line[5:].strip())
+    except Exception:  # noqa: BLE001
+        return False
+    for choice in obj.get("choices") or []:
+        d = choice.get("delta") or {}
+        if d.get("content") or d.get("reasoning_content"):
+            return True
+    return False
+
+
 async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
                                         cid, resolved, virtual_headers, body,
-                                        t0, pool, key, is_virtual, log_recent):
+                                        t0, pool, key, is_virtual, log_recent,
+                                        origin=None):
     """zhanlu(Kilo) 长任务的流式保活转发（仅此通道使用，其他通道走原路径）。
 
     Kilo 的 /session/{id}/message 一次性返回完整 JSON：agent 执行数分钟期间链路
@@ -348,7 +373,7 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
 
     chat_task = asyncio.ensure_future(
         run_in_threadpool(adapter.chat, attempt_body, stream=True,
-                          on_session=_on_session))
+                          on_session=_on_session, origin=origin))
 
     async def gen():
         usage_seen = {"prompt_tokens": 0, "completion_tokens": 0}
@@ -435,12 +460,19 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
             usage_seen["prompt_tokens"] = usage.get("prompt_tokens") or 0
             usage_seen["completion_tokens"] = usage.get("completion_tokens") or 0
             # 若实时进度推过思考，剔除结果里重复的 reasoning 帧；统计口径不变。
+            # 打字机：最终结果帧按固定间隔 flush，制造逐字节奏。适配器按
+            # typewriter_cps 切成小 delta，这里每帧 await 一次让 Starlette 分次写。
+            # 只作用于结果帧，进度/保活帧不经过；内容、token 统计口径完全不变。
+            tw_cps = float(getattr(adapter, "typewriter_cps", 0) or 0)
+            tw_gap = float(getattr(adapter, "typewriter_frame_sec", 0.05) or 0.05)
             for out_chunk in _zhanlu_filter_chunks(
                     result, pushed_reasoning[0], usage_seen,
                     completion_parts, reasoning_parts,
                     display_model=_zhanlu_display_model(attempt_model),
                     stream_id=stream_id):
                 yield out_chunk
+                if tw_cps > 0 and _is_zhanlu_text_frame(out_chunk):
+                    await asyncio.sleep(tw_gap)
         finally:
             # 关闭进度读取器的只读连接。
             if progress[0] is not None:
@@ -482,8 +514,11 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
                             prompt_src.append(body["tools"])
                         usage_seen["prompt_tokens"] = estimate_tokens(
                             json.dumps(prompt_src, ensure_ascii=False))
-                        usage_seen["completion_tokens"] = estimate_tokens(
-                            "".join(completion_parts))
+                        # 去重拒绝轮的提示文本是本地构造、未调用模型，不能估算成
+                        # completion token；prompt 仍按原逻辑估算（与历史口径一致）。
+                        if not usage.get("_dedup"):
+                            usage_seen["completion_tokens"] = estimate_tokens(
+                                "".join(completion_parts))
                         estimated = True
                     except Exception:
                         pass
@@ -966,12 +1001,16 @@ async def chat_completions(request: Request):
         if stream and getattr(adapter, "kind", "") == "zhanlu":
             return await _zhanlu_stream_with_heartbeat(
                 adapter, attempt_body, attempt_model, cid, resolved,
-                virtual_headers, body, t0, pool, key, is_virtual, _log_recent)
+                virtual_headers, body, t0, pool, key, is_virtual, _log_recent,
+                origin=origin)
         try:
             # 适配器全是同步 requests 调用：放进线程池，避免多个 agent 并发时
             # 阻塞事件循环（否则 /admin、/healthz 会被一个慢上游卡住）。
+            chat_kwargs = {"stream": stream}
+            if getattr(adapter, "kind", "") == "zhanlu":
+                chat_kwargs["origin"] = origin
             result, out_model, usage = await run_in_threadpool(
-                adapter.chat, attempt_body, stream=stream)
+                adapter.chat, attempt_body, **chat_kwargs)
             # 成功：熔断复位 + 会话亲和钉住。虚拟 auto 模型钉「本轮真实模型 +
             # 供应商」，否则动态排序在同会话里仍能换成同一供应商的另一个模型。
             pool.record_success(adapter)

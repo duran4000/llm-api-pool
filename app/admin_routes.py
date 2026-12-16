@@ -17,6 +17,8 @@ POST /admin/api/guard/clear  手动解除 web 风控
 POST /admin/api/affinity/clear 清空会话亲和
 POST /admin/api/breaker/reset 复位所有熔断器
 POST /admin/api/stats/reset   重置性能统计（调用/健康度/探测）；token 与请求历史永不重置
+GET  /admin/api/overview      另含 zhanlu_sessions：未结束的 zhanlu 后台会话
+POST /admin/api/zhanlu/sessions/{sid}/abort  按完整 sid 结束指定后台会话
 """
 import json
 import time
@@ -35,6 +37,7 @@ from context_probe import measure_context
 from quiet_gate import describe as describe_quiet, is_active as quiet_is_active
 from dynamic_rank import build_entry, entry_key
 from routes import aggregate_models
+from zhanlu_sessions import ACTIVE_SESSIONS
 
 router = APIRouter()
 
@@ -305,6 +308,8 @@ def admin_overview(request: Request):
         "health_check": pool.health_monitor.describe() if pool.health_monitor else None,
         "model_health": mh.describe() if mh is not None else None,
         "quiet_hours": describe_quiet(request.app.state.config),
+        # 未结束的 zhanlu 后台会话（进程内登记表，随总览 3s 轮询刷新）
+        "zhanlu_sessions": ACTIVE_SESSIONS.describe_active(),
         "dynamic_sort": dynamic_view,
         "exposed_model_count": len({
             m["id"] for m in aggregate_models(pool)
@@ -721,3 +726,26 @@ async def admin_stats_reset(request: Request):
         "preserved": ["token_current", "token_history"]
                      + (["recent_requests"] if keep_recent else []),
     })
+
+
+@router.post("/admin/api/zhanlu/sessions/{sid}/abort")
+def admin_zhanlu_abort(sid: str, request: Request):
+    """管理页「结束任务」：按完整 sid 结束一个未结束的 zhanlu 后台会话。
+
+    只认登记表中的精确 sid（不做前缀/模糊/批量匹配），回调是注册时绑定的那个
+    adapter.abort_session，即复用创建该会话的 zl serve 端口与口令。
+    同步 def 让 FastAPI 放进线程池：abort 自带 5s 超时，不会阻塞事件循环。
+    不触碰 token 统计、请求历史与任何配置。
+    """
+    _require_admin(request)
+    if not sid.startswith("ses_"):
+        raise HTTPException(status_code=400, detail="会话 ID 不合法")
+    res = ACTIVE_SESSIONS.abort_sid(sid)
+    if not res["found"]:
+        raise HTTPException(status_code=404, detail="会话已结束或不存在，请刷新总览")
+    if not res["ok"]:
+        return JSONResponse({
+            "ok": False, "sid": sid,
+            "error": res.get("error") or "abort 未成功（会话可能已结束），请稍后刷新重试",
+        })
+    return JSONResponse({"ok": True, "sid": sid})

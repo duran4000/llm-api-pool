@@ -36,7 +36,7 @@
     {
       "id": "deepseek-v4.1-flash",
       "providers": [
-        "zhanlu"
+        "zhanlu-kilo"
       ],
       "enabled": false,
       "capabilities": ["text"]
@@ -44,7 +44,7 @@
     {
       "id": "glm-5.3-flash",
       "providers": [
-        "zhanlu"
+        "zhanlu-kilo"
       ],
       "enabled": false,
       "capabilities": ["text"]
@@ -150,9 +150,9 @@
       }
     },
     {
-      "id": "zhanlu",
+      "id": "zhanlu-kilo",
       "kind": "zhanlu",
-      "name": "Zhanlu 本地 CLI",
+      "name": "Zhanlu Kilo 桥接",
       "priority": 8,
       "zl_path": "X:/opengpt/Zhanlu/resources/app/zhanlu-agent/bin/zl.exe",
       "agent": "build",
@@ -163,10 +163,27 @@
       "dedupe_replay": true,
       "silent_keepalive_sec": 60,
       "progress_as_content": false,
+      "typewriter_cps": 45,
       "enabled": false,
       "models": {
         "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",
         "glm-5.3-flash": "moma/glm-5.3-flash"
+      }
+    },
+    {
+      "id": "zhanlu",
+      "kind": "zhanlu1",
+      "name": "Zhanlu 直连",
+      "priority": 9,
+      "gateway": "",
+      "timeout": 120,
+      "enabled": false,
+      "models": {
+        "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",
+        "deepseek-latest-flash": "moma/deepseek-latest-flash",
+        "glm-5.3": "moma/glm-5.3",
+        "glm-5.3-flash": "moma/glm-5.3-flash",
+        "qwen3.6-35b-a3b": "moma/qwen3.6-35b-a3b"
       }
     }
   ],

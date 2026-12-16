@@ -902,6 +902,146 @@ cid→底色与全局色表全部一致；36 个 Python 测试脚本全通过。
 不在被要求时以外罗列产出物；改动一律隔离在 `kind=="zhanlu"` 且 `stream=True`
 路径，每个修复补独立测试并跑全量脚本（当前 36 个）。
 
+#### 3.9.12 打字机：本地伪造逐字节奏（2026-12-15 20:xx）
+
+现象：zhanlu 的思考与正文成块出现。三层成因——`POST /session/{id}/message`
+一次性返回完整 JSON（`?stream=true` 亦然）；`_sse_chunks` 虽按 24 字切片，但同步
+`for` 连续 yield、Starlette 一次 flush；`ZhanluProgress.poll()` 每 15s 只给事件级
+整段 part。**上游没有 token 级流**，故只能本地伪造时间分布（方案 A）。
+
+- 通道新增 `typewriter_cps`（字/秒，0 关闭，默认 45），adapter 上
+  `typewriter_frame_sec=0.05` 作为单一真相源；`_sse_chunks` 按 `cps*frame_sec`
+  细切片，整段超过 `TYPEWRITER_MAX_SEC=12` 自动提速，避免任务结束后再拖几十秒。
+- `routes` 结果帧循环里 `await asyncio.sleep(frame_sec)`，且用
+  `_is_zhanlu_text_frame()` 只对带非空 content / reasoning_content 的帧延迟；
+  role / usage / stop / [DONE] 与进度帧、静默保活帧都不经过，故
+  `<!--zl-progress-->` 标记和自适应 Markdown 围栏不会被切碎
+  （与历史上「始终一行显示」的 ANSI / 换行坑同类风险）。
+- 只改 flush 节奏：`completion_parts` / `reasoning_parts` 拼接结果不变，token
+  统计与请求历史口径不动；`dedupe_replay` 按请求指纹 + 会话年龄判定，与响应
+  分帧时序无关；持续有效 `data:` 帧对 300s 看门狗反而是正向收益。
+- 改动是**代码结构**，按本节「五」的纪律必须重启加载；字段值后续可在管理页
+  热重载调整。
+
+未做：B（每个新 part 就地匀速展开，需 1~2s 轮询 + 打字机缓冲队列）、
+C（实测 `part` 表 reasoning.text 是否逐 token 增长，唯一不伪造的路径）。
+
+#### 3.9.13 管理页显示并结束未完成的后台会话（2026-12-15 22:xx）
+
+此前只能靠日志 `session registered / finished` 和只读查 `zhanlu.db` 判断
+「哪个 zhanlu 任务还没结束」，要停还得手工按完整 sid 调 `/abort`。
+现在把进程内 `ACTIVE_SESSIONS` 登记表暴露到总览页：
+
+- `SessionRegistry.describe_active()` 只返回 `sid / chars(指纹长度) / age_sec`，
+  **不把请求正文或 abort 回调送出进程**，按已运行时间倒序（最老的排最前）。
+  `snapshot()` 旧格式不动，避免影响 `select_stale` 等既有调用与测试。
+- `SessionRegistry.abort_sid(sid)` 按**完整 sid 精确匹配**，调用注册时绑定的那个
+  `adapter.abort_session`（不同 serve 端口/口令不能混用）；成功后 `discard`，
+  失败或异常则保留条目，让管理页还能看到并重试。绝不做前缀/模糊/批量 abort。
+- `GET /admin/api/overview` 新增 `zhanlu_sessions` 字段，随总览 3 秒轮询刷新；
+  新增 `POST /admin/api/zhanlu/sessions/{sid}/abort`（`_require_admin` 鉴权，
+  400 非法 ID / 404 已结束 / 200 `ok=false` 带 error）。同步 `def` 由 FastAPI
+  放进线程池，abort 自带 5s 超时，不阻塞事件循环。
+- 管理页总览新增「后台任务」区块：会话 ID、供应商标签、已运行、请求规模、
+  「结束任务」按钮；空态显示「当前没有未结束的后台任务」。结束前有自绘确认框，
+  明确写出「只影响这一个会话，token 统计与请求历史不变」。
+- 该接口只是把已有的 `/abort` 能力做成可见入口，**不改 token 口径、请求历史、
+  任何配置，也不改变自动 stale 清理/重放拦截逻辑**。
+
+注意：登记表是进程内内存，重启即空；管理页看到的是「本进程仍在等待响应的
+zhanlu 会话」，`zl serve` 侧孤儿任务不在其中。改了 `admin_routes.py`，需重启生效。
+
+补（2026-12-16）：为区分多个活跃会话，登记表增加展示用 `meta`。
+`OriginResolver` 在请求刚进来时解析出的来源进程（如 `Trae CN.exe`）经
+`chat_completions` → zhanlu 分支 → `ZhanluAdapter.chat(origin=...)` →
+`ACTIVE_SESSIONS.register(meta=...)` 落到登记表；`describe_request()` 从
+messages 只提取 `caller / title / workspace / model`：
+title 是**首条 user 消息剥离 `<system-reminder>` 等注入块后截前 80 字的任务摘要**
+（OpenAI 兼容接口不传 Trae 官方会话标题），workspace 抓 `Default cwd`，便于按
+项目区分。**元信息只用于管理页展示与日志，不参与 fingerprint / pick_victim /
+select_duplicate 任何判定**，也不把请求正文送出进程。老式三参数 `register()`
+仍兼容；`snapshot()` 格式不变。管理页新增「来源客户端」「会话标题 / 任务摘要」
+两列，表头 title 说明摘要口径。夹具（FakeAdapter / SpyRegistry）同步跟上签名。
+
+---
+
+#### 3.9.14 空流判负与进度正文收尾（2026-12-16 15:27~17:21）
+
+一个 2.5 小时的长任务跑完，结果完整落在 `zhanlu.db`（497 part、最终回复 1436 字），
+Trae 却一个字都没显示：`errorCode=3003, errorMessage=llm response empty stream`。
+时间线对齐后发现两个独立问题叠加：
+
+1. **首次判负来自 Trae 云端**：15:57:37 首次 3003，比我们第一条 `replay dedup`
+   日志早 4 秒。它在约 30 分钟处自行把 round 判成空流，随后自动重试
+   （`Scheduling automatic retry` → `Setting agent message status to Failed`）。
+   触发点在 Trae 侧，客户端日志只给出 empty stream 结论。
+2. **重试循环来自我们的空响应**：每次重试的 messages 逐字相同（42811 字符），
+   命中 `select_duplicate` → `_duplicate_result()` 返回**空 content + stop**。
+   Trae 把「空 content」判成空流 → 自动重试 → 再次命中 → 再次空流。服务端日志
+   16:00 后 `replay dedup` 24 次，与客户端 15:57/16:08 两轮 3003 精确对齐。
+   **用户点「继续」只是拿到又一次空流**，而原任务一直在跑（17:21:33 才 finished，
+   最终回复 1436 字完整落库），所以出现「总览页显示运行中、Trae 却报错」的分裂。
+
+**修复**（`app/adapters/zhanlu.py`、`app/routes.py`）：
+- `_duplicate_result()` 改为返回**非空 content**：一段包在 `<!--zl-progress-->...
+  <!--/zl-progress-->` 里的短提示「重复的自动重试请求已跳过」。Trae 收到非空正文
+  后 round 正常收尾，不再判 empty stream；标记让提示在下一轮回传时被
+  `_strip_progress` 剥离、指纹里只剩空 assistant 段。
+  - 这里**不能用**严格「带提示指纹 == 原指纹」：Trae 把提示作为 assistant 消息
+    回传后，若指纹仍一致，「用户点继续」也会被判成重放、永远返回提示而卡死。
+    留空段正是让「自动重放（逐字相同）命中、用户主动继续（多了 assistant）放行」
+    两者分开的关键（测试断言刻意覆盖这两面）。
+- 统计口径：`usage` 全 0 附加 `_dedup=True` 内部标记；`routes` 的 token 估算
+  见到该标记时**不把提示文本估算成 completion token**（prompt 仍按原逻辑估算，
+  与历史一致）。usage 不会发给客户端，只在本进程内传递，不影响上游协议。
+- 同时收尾进度双通道：本轮把 `config.json` 的 `progress_as_content` 由 `true`
+  改回 `false`（历史默认），
+  进度只走 reasoning 通道，正文只留最终结果。之前双通道并行会让带反引号/
+  hexdump/`…(截断)` 的进度块挤进正文，叠加打字机小 delta 反复重渲染，出现
+  `<!--zl-progress-->` 半截标记和围栏乱入正文（「代码和文字混在一起」）。
+  配置已备份为 `config.json.bak_before_progress_off_*`。
+
+回归 `tests/test_zhanlu_dedup_notice.py` 18 项：非空提示/标记/usage/_dedup、
+strip 后为空、逐字重放指纹一致 vs 带提示指纹不同、统计不虚增。
+
+#### 3.9.15 zhanlu1 直连通道（实验，2026-12-16）
+
+**来源**：外部交接文档 `HANDOFF.md`（用户自行引入），主张绕开湛卢客户端的
+agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 OpenAI 接口。
+用户确认用自己账号/自己额度实现，作为主用通道，其余通道作冷备份不同时启用。
+
+**原理（我们只做本机凭据复用，不碰服务端）**
+- `auth_zhanlu.json` 用 `.zhanlu-auth.key`（32B）做 AES-256-GCM 加密；
+  profile 的 AAD 是 `zhanlu-profile-v2`，device 私钥是 `zhanlu-device-v1`。
+  解出 `cloudSession.refreshToken` / `cloudBaseUrl` / `gateways` 与 ES256(P-256)
+  设备私钥（含裸 d）。
+- 自签 DPoP proof：`htm/htu/iat/jti/ath`，ES256 **P1363 裸签名（r||s，64B）**
+  —— cryptography 默认出 DER，必须 `decode_dss_signature` 后拼 r+s，否则上游 401
+  `INVALID_PROOF`；`htu` 必须与实际 URL 一字不差，每次 jti 唯一防 `PROOF_REPLAYED`。
+- `POST {cloudBaseUrl}/api/client-auth/refresh` 用 refreshToken + DPoP 换
+  accessToken（15min）；每次返回会轮换 refreshToken（旧的立即失效）。
+  模型请求带 `Authorization: DPoP <token>` + `DPoP: <proof>` + `X-ZL-Credential-ID: official`。
+
+**实现边界与安全约束**
+- `app/zl_direct_auth.py`：解密/DPoP/refresh，线程安全，accessToken 提前 90s 刷新；
+  token/私钥只在内存，**绝不进日志/异常**。轮换后的 refreshToken 只写本模块
+  `.direct-token.json`（0600），**不回写官方 auth 文件**——避免与仍在线的官方
+  客户端争用会轮换的 refreshToken（HANDOFF.md 第 249 行明确警告「只能一处跑」）。
+- `app/adapters/zhanlu1.py`：标准 OpenAI 直连，短名→`moma/xxx`，SSE 原样透传；
+  没有 session/进度/静默保活/abort/打字机那一套（那些是 agent 中间层的产物）。
+  4xx→Rejected、401/403/429/5xx→Unavailable，HTTPError 保留状态码与 body。
+  `http_post`/`opener` 可注入，测试全程不触网、不用真实 token。
+- 工厂/config_editor/admin 均已注册；zhanlu1 列为 PROTECTED_KINDS（不可删/改类型）；
+  运行配置与 example 都加了通道，**默认 `enabled:false`**，备份
+  `config.json.bak_before_zhanlu1_*`。管理页字段区有红色风险提示。
+
+**风险（已知并接受）**：① 自签 DPoP 模拟官方客户端可能违反服务条款、有封号风险；
+② 必须只启用 zhanlu1、停用 zhanlu 与官方客户端作冷备份，否则 refreshToken 互踢、
+全部掉线（用户已明确会这样做）。**本轮只落代码与配置，未启用、未触网、未实测真请求，
+未重启**——是否启用与实测由用户另行授权。
+
+回归：`tests/test_zl_direct_auth.py` 22 项、`tests/test_zhanlu1_adapter.py` 18 项。
+
 ---
 
 ### 3.10 供应商可达性监测（health_monitor.py，2026-12-02 新增）

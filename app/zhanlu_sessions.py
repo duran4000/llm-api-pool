@@ -67,6 +67,52 @@ DUPLICATE_MIN_AGE_SEC = 120.0
 _INTERRUPT_MARKERS = ("[Request interrupted by user]", "<user_input>")
 _ROLES = ("system", "user", "assistant")
 
+# 管理页「会话标题」摘要：Trae 不通过 OpenAI 兼容接口传官方会话标题，
+# 因此只从请求里提取短摘要 + 工作目录，绝不把整段请求正文带出进程。
+_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL | re.I)
+_TAG_RE = re.compile(r"<[^>\n]{1,80}>")
+_CWD_RE = re.compile(
+    r"(?:Default cwd|Workspace(?: root)?|Working directory)\s*[:：]\s*([^\r\n]+)",
+    re.I)
+TITLE_MAX = 80
+# 管理页展示的元信息字段，缺省值让老会话/测试注册的会话也能安全渲染。
+META_FIELDS = ("caller", "title", "workspace", "model")
+
+
+def describe_request(messages, origin=None, model=""):
+    """从请求里提取管理页区分会话用的轻量元信息。
+
+    - caller：来源进程名（OriginResolver 给出的 {"name": "Trae CN.exe"}）。
+    - title：第一条有实质内容的 user 文本，剥离 <system-reminder> 等注入块、
+      折叠空白后截前 TITLE_MAX 字。这是「任务摘要」，不是 Trae 的官方会话标题。
+    - workspace：从 <system-reminder> 里抓 Default cwd / Workspace，便于区分项目。
+    - model：本次对外请求的模型名（未带 @zhanlu 后缀的原名）。
+
+    只做只读字符串处理，不参与 fingerprint / 前缀判定，绝不影响去重与清理。
+    """
+    caller = "-"
+    if isinstance(origin, dict):
+        caller = str(origin.get("name") or "-")
+    elif origin:
+        caller = str(origin)
+    workspace = ""
+    title = ""
+    for m in messages or []:
+        if not isinstance(m, dict) or str(m.get("role") or "").strip() != "user":
+            continue
+        text = _norm_content(m.get("content"))
+        if not workspace:
+            hit = _CWD_RE.search(text)
+            if hit:
+                workspace = hit.group(1).strip()[:120]
+        clean = _TAG_RE.sub(" ", _REMINDER_RE.sub(" ", text))
+        clean = re.sub(r"\s+", " ", clean).strip()
+        if len(clean) >= 4:
+            title = clean[:TITLE_MAX] + ("…" if len(clean) > TITLE_MAX else "")
+            break
+    return {"caller": caller, "title": title, "workspace": workspace,
+            "model": str(model or "")}
+
 
 def _norm_content(content):
     """把 OpenAI content（str 或 list[text]）规范化成纯文本。"""
@@ -124,13 +170,14 @@ def _is_continuation(cand, cur):
 
 
 class ActiveSession(object):
-    __slots__ = ("sid", "fingerprint", "abort", "started")
+    __slots__ = ("sid", "fingerprint", "abort", "started", "meta")
 
-    def __init__(self, sid, fp, abort):
+    def __init__(self, sid, fp, abort, meta=None):
         self.sid = sid
         self.fingerprint = fp
         self.abort = abort            # bound method: adapter.abort_session
         self.started = time.time()
+        self.meta = dict(meta or {})  # 仅管理页展示用，不参与任何判定
 
 
 class SessionRegistry(object):
@@ -140,13 +187,13 @@ class SessionRegistry(object):
         self._lock = threading.Lock()
         self._items = {}             # sid -> ActiveSession
 
-    def register(self, sid, fp, abort):
+    def register(self, sid, fp, abort, meta=None):
         if not sid:
             return
         with self._lock:
-            self._items[sid] = ActiveSession(sid, fp, abort)
-        log.info("session registered: sid=%s chars=%d active=%d",
-                 sid, len(fp), len(self._items))
+            self._items[sid] = ActiveSession(sid, fp, abort, meta)
+        log.info("session registered: sid=%s chars=%d active=%d caller=%s",
+                 sid, len(fp), len(self._items), (meta or {}).get("caller", "-"))
 
     def finish(self, sid):
         """chat() 正常/异常收尾时注销。"""
@@ -210,6 +257,47 @@ class SessionRegistry(object):
     def snapshot(self):
         with self._lock:
             return [(s.sid, len(s.fingerprint)) for s in self._items.values()]
+
+    def describe_active(self):
+        """管理页用：返回活跃会话明细（不含指纹原文 / abort 回调）。
+
+        只暴露 sid、指纹长度与已运行秒数，避免把整段请求文本送到管理页；
+        按运行时间倒序，最老的（最可能是卡住的）排在最前。
+        """
+        now = time.time()
+        with self._lock:
+            items = [{
+                "sid": s.sid,
+                "chars": len(s.fingerprint),
+                "age_sec": round(now - s.started, 1),
+                **{k: str(s.meta.get(k) or ("-" if k == "caller" else ""))
+                   for k in META_FIELDS},
+            } for s in self._items.values()]
+        items.sort(key=lambda x: -x["age_sec"])
+        return items
+
+    def abort_sid(self, sid):
+        """管理页「结束任务」：按**完整** sid 精确匹配并调用创建它的 adapter.abort。
+
+        安全约束与 select_stale 一脉相承：绝不做前缀/模糊匹配，绝不批量 abort；
+        abort 回调是注册时绑定的那个 adapter（不同 serve 端口/口令不能混用）。
+        成功后 discard 移出候选集；失败保留条目，让管理页还能看到并重试。
+        """
+        with self._lock:
+            s = self._items.get(sid)
+        if s is None:
+            return {"found": False, "ok": False}
+        try:
+            ok = bool(s.abort(s.sid))
+        except Exception as exc:  # noqa: BLE001 - 对外接口必须收敛异常
+            log.warning("admin abort exception: sid=%s err=%r", sid, exc)
+            return {"found": True, "ok": False, "error": repr(exc)[:200]}
+        if ok:
+            self.discard(sid)
+            log.info("admin abort ok: sid=%s", sid)
+        else:
+            log.warning("admin abort failed: sid=%s", sid)
+        return {"found": True, "ok": ok}
 
 
 # 进程内单例：zhanlu adapter 共用；其他通道完全不接触。

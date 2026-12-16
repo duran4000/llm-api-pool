@@ -45,7 +45,7 @@ import urllib.error
 import urllib.request
 
 from base import Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED
-from zhanlu_sessions import ACTIVE_SESSIONS, fingerprint
+from zhanlu_sessions import ACTIVE_SESSIONS, fingerprint, describe_request
 
 log = logging.getLogger("pool.zhanlu")
 
@@ -73,6 +73,15 @@ DEFAULT_LONG_TASK_TIMEOUT = 86400.0  # 24h；可用配置 long_task_timeout 覆�
 # 不被当成有效事件。静默超过该秒数后由 routes 推一帧带进度标记的有效 data:
 # 帧，持续重置看门狗；0 表示关闭。默认 60s 远小于 300s。
 DEFAULT_SILENT_KEEPALIVE_SEC = 60.0
+
+# 打字机（本地伪造逐字节奏）：Kilo 的 /message 一次性返回完整 JSON，上游没有
+# token 级流；part 表只有事件级增量。把最终结果切成小 delta、按固定间隔 flush，
+# 只改本地帧节奏，不改内容、不改 token 统计、不产生额外上游请求。
+# cps = 每秒字数（0 关闭），frame_sec = 每帧间隔（routes 里据此 await sleep）。
+# 长答案按 TYPEWRITER_MAX_SEC 自动加速，避免任务结束后再拖几十秒播完。
+DEFAULT_TYPEWRITER_CPS = 45.0
+TYPEWRITER_FRAME_SEC = 0.05
+TYPEWRITER_MAX_SEC = 12.0
 
 DEFAULT_MODELS = {
     "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",
@@ -206,7 +215,8 @@ class ZhanluAdapter(Adapter):
                  long_task_timeout=DEFAULT_LONG_TASK_TIMEOUT,
                  auto_abort_stale=True, dedupe_replay=True,
                  silent_keepalive_sec=DEFAULT_SILENT_KEEPALIVE_SEC,
-                 progress_as_content=False):
+                 progress_as_content=False,
+                 typewriter_cps=DEFAULT_TYPEWRITER_CPS):
         super().__init__(cid, name, priority, timeout=timeout)
         self.long_task_timeout = float(long_task_timeout)
         # 「停止后继续」时自动清理同一对话的旧任务；关掉即恢复为纯被动等断开。
@@ -219,6 +229,9 @@ class ZhanluAdapter(Adapter):
         # 认了推理模型名，reasoning_content 会被渲染成可折叠思考块，正文那份
         # 就成了重复；默认关，配置 progress_as_content=true 可热重载切回。
         self.progress_as_content = bool(progress_as_content)
+        # 打字机速率（字/秒，0 关闭）与每帧间隔；routes 从实例上读取，热重载即生效。
+        self.typewriter_cps = float(typewriter_cps)
+        self.typewriter_frame_sec = TYPEWRITER_FRAME_SEC
         self.zl_path = os.path.expandvars(os.path.expanduser(zl_path or ""))
         self.model_table = dict(model_table or DEFAULT_MODELS)
         self.agent = agent
@@ -313,6 +326,7 @@ class ZhanluAdapter(Adapter):
             silent_keepalive_sec=float(ch.get(
                 "silent_keepalive_sec", DEFAULT_SILENT_KEEPALIVE_SEC)),
             progress_as_content=ch.get("progress_as_content", False),
+            typewriter_cps=float(ch.get("typewriter_cps", DEFAULT_TYPEWRITER_CPS)),
         )
 
     # ---------------------------------------------------------------- 进程托管
@@ -820,28 +834,39 @@ class ZhanluAdapter(Adapter):
             return ""
 
     @staticmethod
-    def _slice_text(text):
-        """按换行切、再按 ~24 字切片，保证有多次 delta。"""
+    def _slice_text(text, size=24):
+        """按换行切、再按 size 字切片，保证有多次 delta（默认 24，兼容原行为）。"""
         pieces = []
         for line in (text or "").splitlines(keepends=True):
-            if len(line) <= 24:
+            if len(line) <= size:
                 pieces.append(line)
             else:
-                for i in range(0, len(line), 24):
-                    pieces.append(line[i:i + 24])
+                for i in range(0, len(line), size):
+                    pieces.append(line[i:i + size])
         return pieces or [""]
 
     @staticmethod
-    def _sse_chunks(text, model, reasoning=""):
+    def _sse_chunks(text, model, reasoning="", typewriter_cps=0,
+                    frame_sec=TYPEWRITER_FRAME_SEC):
         """把完整文本切成 OpenAI SSE 分片（按行/句，模拟流式）。
 
         reasoning 先于正文以 delta.reasoning_content 发出，Trae/Cherry 用它显示
         思考过程；token 口径不变（step-finish 的 reasoning token 不并入 completion）。
+        typewriter_cps > 0 时按「每秒字数」细切片：每片约 cps*frame_sec 字，
+        routes 每帧 await frame_sec，合起来就是匀速逐字节奏；整段超过
+        TYPEWRITER_MAX_SEC 的自动提速，避免任务结束后长时间空转。
         """
         import uuid
         rid = "chatcmpl-" + uuid.uuid4().hex[:12]
-        rpieces = ZhanluAdapter._slice_text(reasoning) if reasoning else []
-        cpieces = ZhanluAdapter._slice_text(text)
+        size = 24
+        cps = float(typewriter_cps or 0)
+        if cps > 0:
+            total = len(text or "") + len(reasoning or "")
+            cps = max(cps, total / TYPEWRITER_MAX_SEC)
+            # 四舍五入而非向下取整：否则长答案帧数偏多，会突破 MAX_SEC 封顶。
+            size = max(1, int(cps * frame_sec + 0.5))
+        rpieces = ZhanluAdapter._slice_text(reasoning, size) if reasoning else []
+        cpieces = ZhanluAdapter._slice_text(text, size)
 
         def gen():
             def frame(delta, finish=None):
@@ -862,19 +887,35 @@ class ZhanluAdapter(Adapter):
 
         return gen()
 
+    # 等长重放被拒绝时回给客户端的提示文本。必须非空：Trae 把「content 全空 +
+    # finish_reason=stop」判为 3003 llm response empty stream，把整条消息标
+    # Failed 并反复重试（实测 15:57 / 16:08 各一轮，每次几条 dedup）。非空
+    # content 让 round 正常收尾；文本用 zl-progress 标记包裹，下一轮回传历史时
+    # 被 _strip_progress 剥离，不污染 Kilo 上下文，也不改变对话指纹。
+    _DEDUP_NOTICE = (
+        "\n" + _PROGRESS_MARK_BEGIN + "\n\n"
+        "[提示] 这是一条重复的自动重试请求，原任务仍在执行，本次已跳过；"
+        "不会新建会话，也不会重复消耗 token。\n\n"
+        + _PROGRESS_MARK_END + "\n"
+    )
+
     @staticmethod
     def _duplicate_result(stream, model_id):
-        """等长重放被拒绝时的「空终态」响应。
+        """等长重放被拒绝时的「非空终态」响应。
 
         不新建 session、不调 /message、不 abort 任何已有会话、不产生 token。
-        返回空正文 + finish_reason=stop 的正常响应：Trae 云端的 round 收到终态后
-        不再继续重放，空 content 也不会往对话历史里塞文本。
-        统计口径不变（routes 照常记成功），usage 全 0 表示本轮确无真实消耗。
+        返回带 zl-progress 标记的短提示 + finish_reason=stop：Trae 的 round
+        收到非空 content 就不会判 3003 empty stream、不再反复重试；提示文本
+        在下一轮回传时被剥离，不进 Kilo 上下文、不改变对话指纹。
+        统计口径不变：usage 全 0 且带 _dedup 标记，routes 据此不把提示文本
+        估算成 completion token（prompt 仍按原逻辑估算，与历史一致）。
         """
         import uuid
-        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        usage = {"prompt_tokens": 0, "completion_tokens": 0,
+                 "total_tokens": 0, "_dedup": True}
         if stream:
-            return ZhanluAdapter._sse_chunks("", model_id, ""), model_id, usage
+            return (ZhanluAdapter._sse_chunks(
+                ZhanluAdapter._DEDUP_NOTICE, model_id, ""), model_id, usage)
         return {
             "id": "chatcmpl-" + uuid.uuid4().hex[:12],
             "object": "chat.completion",
@@ -882,7 +923,7 @@ class ZhanluAdapter(Adapter):
             "model": model_id,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": "",
+                "message": {"role": "assistant", "content": ZhanluAdapter._DEDUP_NOTICE,
                             "reasoning_content": "", "refusal": None},
                 "finish_reason": "stop",
             }],
@@ -891,8 +932,9 @@ class ZhanluAdapter(Adapter):
 
     # ---------------------------------------------------------------- 核心
 
-    def chat(self, body: dict, stream: bool, on_session=None):
-        """on_session(sid): 建好 session 后回调，供心跳循环读实时进度（默认 None）。"""
+    def chat(self, body: dict, stream: bool, on_session=None, origin=None):
+        """on_session(sid): 建好 session 后回调，供心跳循环读实时进度（默认 None）。
+        origin: 来源进程信息（OriginResolver），仅用于管理页展示活跃会话归属。"""
         client_model = (body.get("model") or "").strip()
         short, model_id = self._resolve(client_model)
         if not model_id:
@@ -944,7 +986,9 @@ class ZhanluAdapter(Adapter):
                                 "创建 Zhanlu session 失败：%s" % str(session)[:200])
         # 登记当前会话：记录建会话时的指纹 + 本适配器的 abort 方法（不同通道的
         # zl serve 端口/口令不同，必须用创建它的 adapter 去 abort）。
-        ACTIVE_SESSIONS.register(sid, fp, self.abort_session)
+        ACTIVE_SESSIONS.register(
+            sid, fp, self.abort_session,
+            meta=describe_request(body.get("messages"), origin, client_model))
         registered = True
         if on_session:
             try:
@@ -985,7 +1029,10 @@ class ZhanluAdapter(Adapter):
             }
             source_model = model_id
             if stream:
-                return self._sse_chunks(text, source_model, reasoning), source_model, usage
+                return (self._sse_chunks(text, source_model, reasoning,
+                                         typewriter_cps=self.typewriter_cps,
+                                         frame_sec=self.typewriter_frame_sec),
+                        source_model, usage)
 
             import uuid
             return {
