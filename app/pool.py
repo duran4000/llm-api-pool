@@ -104,8 +104,9 @@ class ChannelPool:
 
     def __init__(self, adapters, fail_threshold=3, cooldown=300,
                  half_open_probes=1, affinity_window=15.0, prefer_official=False,
-                 model_pool=None, auto_router_config=None, health_monitor=None,
-                 model_health=None, dynamic_ranker=None):
+                 model_pool=None, auto_router_config=None, auto_pools_config=None,
+                 health_monitor=None, model_health=None, dynamic_ranker=None,
+                 same_channel_retries=1):
         # 按优先级升序
         self.adapters = sorted(adapters, key=lambda a: (a.priority, a.cid))
         # 资源池：模型 -> 提供者顺序（管理页拖动决定）。未在池中的模型沿用通道优先级。
@@ -113,12 +114,21 @@ class ChannelPool:
             m.get("id"): m for m in (model_pool or [])
             if isinstance(m, dict) and m.get("id") and m.get("enabled", True)
         }
-        # 虚拟 auto 模型：配置缺失时默认关闭（老配置行为不变）
+        # 虚拟地址池：内置 auto_router（老配置行为不变）+ 自定义 auto_pools。
+        # 每个池都是一个独立对外模型 ID，候选与策略互不影响。
         self.auto_router = AutoRouter(self, auto_router_config)
+        self.auto_pools = [AutoRouter(self, cfg)
+                           for cfg in (auto_pools_config or [])
+                           if isinstance(cfg, dict)]
         self.fail_threshold = fail_threshold
         self.cooldown = cooldown
         self.half_open_probes = half_open_probes
         self.prefer_official = prefer_official
+        # 上游不可用错误在切换到下一候选前的同通道重试次数（默认 1 次）。
+        try:
+            self.same_channel_retries = max(0, min(5, int(same_channel_retries)))
+        except (TypeError, ValueError):
+            self.same_channel_retries = 1
         self._breakers = {a.cid: _Breaker(fail_threshold, cooldown, half_open_probes)
                           for a in self.adapters}
         self._affinity = SessionAffinity(affinity_window)
@@ -136,6 +146,19 @@ class ChannelPool:
         for a in self.adapters:
             if a.cid == cid:
                 return a
+        return None
+
+    def virtual_routers(self):
+        """全部启用的虚拟地址池（内置 auto_router 在前，自定义池按配置顺序）。"""
+        out = [r for r in [self.auto_router] + list(self.auto_pools)
+               if r.enabled]
+        return out
+
+    def virtual_router(self, model):
+        """按对外模型 ID 找到对应虚拟池；非虚拟模型返回 None。"""
+        for router in self.virtual_routers():
+            if router.is_virtual(model):
+                return router
         return None
 
     # ---- 供应商「对外可用」统一判据：配置启用 且 网络可达 ----
@@ -317,6 +340,42 @@ class ChannelPool:
 
     # ---------------------------------------------------------------- 主入口
 
+    def fallback_candidates(self, exclude_pairs=(), client_ip="", body=None,
+                            router=None):
+        """原候选链耗尽后，按指定虚拟池的轮换/动态排序规则给出其它模型候选。
+
+        返回 [(model, adapter), ...]，已排除 exclude_pairs（(model, cid) 二元组）。
+        遵循 router.ordered_entries：策略轮换、动态排序、优先模型、资源池供应商
+        顺序、模态/熔断/可用性过滤全部一致。router 为空时退回内置 auto_router，
+        保持旧调用签名不变。资源池为空（兼容模式）时没有候选，返回空列表。
+        """
+        if router is None:
+            router = getattr(self, "auto_router", None)
+        if router is None:
+            return []
+        seen = set()
+        for pair in (exclude_pairs or ()):
+            try:
+                seen.add((str(pair[0]), str(pair[1])))
+            except Exception:
+                continue
+        try:
+            entries = router.ordered_entries(client_ip or "", body, trace=None) or []
+        except Exception:  # noqa: BLE001 选路异常不能影响主链路
+            return []
+        out = []
+        for model, adapter in entries:
+            pair = (str(model), str(getattr(adapter, "cid", "")))
+            if pair in seen:
+                continue
+            if not self.is_usable(adapter):
+                continue
+            if not self.is_model_usable(model, adapter.cid):
+                continue
+            seen.add(pair)
+            out.append((model, adapter))
+        return out
+
     def build_chain(self, body: dict, client_ip="") -> dict:
         """选路：产出「待尝试通道链」（按优先级 + 会话亲和），不发起真实请求。
 
@@ -456,4 +515,5 @@ class ChannelPool:
             "health_check": self.health_monitor.describe() if self.health_monitor else None,
             "model_health": self.model_health.describe() if self.model_health else None,
             "auto_router": self.auto_router.describe(),
+            "auto_pools": [r.describe() for r in self.auto_pools],
         }

@@ -327,6 +327,11 @@
           <input type="number" id="cfg-fail-threshold" min="1">
         </div>
         <div class="field">
+          <label>上游不可用重试次数（同通道，0 关闭）</label>
+          <input type="number" id="cfg-same-channel-retries" min="0" max="5" step="1">
+          <div class="hint">超时/5xx/连接失败时先在同通道重试；仍失败则按轮换规则换下一个模型继续试，全部失败才返回错误</div>
+        </div>
+        <div class="field">
           <label>熔断冷却（秒）</label>
           <input type="number" id="cfg-cooldown" min="5">
         </div>
@@ -402,6 +407,19 @@
           <input type="number" id="cfg-auto-affinity" min="0" max="1440" step="1" value="10">
           <div class="hint">同一会话钉住上次成功的（模型，供应商）；只有故障/下架/模态不匹配才换。0 = 关闭亲和</div>
         </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">自定义虚拟地址池</div>
+      <p class="hint" style="margin-bottom:12px">
+        每个池都是一个独立对外模型 ID（如 coding-pool、cheap-pool），功能与上面的 auto-router 完全相同：
+        可自行添加模型候选，按该池自己的策略挑选/轮换；客户端在 /v1/models 看到并选择它们。
+        ID 不能与真实模型或其它池重名；候选格式 模型@供应商，留空=用资源池全部模型。
+      </p>
+      <div id="auto-pools-list"></div>
+      <div class="btn-row">
+        <button class="btn-primary" onclick="addAutoPool()">+ 新增地址池</button>
       </div>
     </div>
 
@@ -932,7 +950,8 @@ let editingCid = null;       // 正在编辑的供应商 id（null=新增）
 let channelsDraft = null;    // 前端编辑中的 channels 数组（字典）
 let modelPoolDraft = null;   // 资源池草稿：[{id, providers:[cid], enabled}]
 let providerRuntime = {};    // 供应商实时状态：{cid: {state, detail, enabled, reachable}}
-let autoRouterDraft = null;  // 虚拟 auto 模型草稿
+let autoRouterDraft = null;  // 内置虚拟 auto 模型草稿
+let autoPoolsDraft = [];     // 自定义虚拟地址池草稿
 let probeResults = [];       // 最近一次模型检测结果
 const PROTECTED_KINDS = ["web", "mobilework", "zhanlu_kilo", "zhanlu"];  // 可改名，不可删除/改类型
 
@@ -1741,6 +1760,105 @@ async function clearLogs() {
 
 const AUTO_ROUTER_DEFAULT = {enabled: false, id: "auto-router", strategy: "priority",
   rotation_scope: "client", affinity_window: 600, candidates: []};
+const AUTO_POOL_DEFAULT = {enabled: false, id: "", strategy: "priority",
+  rotation_scope: "client", affinity_window: 600, candidates: []};
+
+function poolCandidatesText(pool) {
+  return (pool.candidates || []).map(c =>
+    (c.providers || []).length
+      ? c.providers.map(cid => c.model + "@" + cid).join(",")
+      : c.model).join(", ");
+}
+
+function renderAutoPools() {
+  const host = $("auto-pools-list");
+  if (!host) return;
+  const pools = autoPoolsDraft || [];
+  if (!pools.length) {
+    host.innerHTML = '<div class="hint" style="padding:8px 0">暂无自定义地址池。点下方按钮新增。</div>';
+    return;
+  }
+  const stratOpts = ["priority", "round_robin", "best", "random", "dynamic"];
+  host.innerHTML = pools.map((p, i) => `
+    <div style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:12px">
+      <div class="btn-row" style="margin:0 0 10px">
+        <strong>地址池 ${i + 1}</strong>
+        <button class="btn-danger btn-sm" type="button" style="margin-left:auto"
+          onclick="removeAutoPool(${i})">删除此池</button>
+      </div>
+      <div class="fields-3">
+        <div class="field">
+          <label>启用</label>
+          <select data-pi="${i}" data-k="enabled">
+            <option value="true"${p.enabled ? " selected" : ""}>启用</option>
+            <option value="false"${p.enabled ? "" : " selected"}>停用</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>对外模型 ID</label>
+          <input type="text" data-pi="${i}" data-k="id" value="${esc(p.id || "")}" placeholder="coding-pool">
+        </div>
+        <div class="field">
+          <label>选择策略</label>
+          <select data-pi="${i}" data-k="strategy">
+            ${stratOpts.map(s => `<option value="${s}"${(p.strategy || "priority") === s ? " selected" : ""}>${s}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label>轮换计数范围</label>
+          <select data-pi="${i}" data-k="rotation_scope">
+            <option value="client"${(p.rotation_scope || "client") === "client" ? " selected" : ""}>client</option>
+            <option value="global"${p.rotation_scope === "global" ? " selected" : ""}>global</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>会话亲和窗口（分钟）</label>
+          <input type="number" data-pi="${i}" data-k="affinity_min" min="0" max="1440" step="1"
+            value="${Math.round((p.affinity_window == null ? 600 : Number(p.affinity_window)) / 60)}">
+        </div>
+      </div>
+      <div class="field">
+        <label>候选模型（逗号分隔）</label>
+        <input type="text" data-pi="${i}" data-k="candidates" value="${esc(poolCandidatesText(p))}"
+          placeholder="deepseek-chat@deepseek, glm-5@zhanlu">
+        <div class="hint">格式 模型@供应商；留空=使用资源池全部模型</div>
+      </div>
+    </div>`).join("");
+}
+
+function collectAutoPools() {
+  const nodes = document.querySelectorAll("#auto-pools-list [data-pi]");
+  const out = (autoPoolsDraft || []).map((p, i) => Object.assign({}, p));
+  nodes.forEach(n => {
+    const i = Number(n.getAttribute("data-pi")), k = n.getAttribute("data-k");
+    if (!out[i]) return;
+    if (k === "affinity_min") {
+      const v = Math.max(0, parseFloat(n.value) || 0) * 60;
+      out[i].affinity_window = v;
+    } else if (k === "candidates") {
+      out[i].candidates = parseAutoCandidates(n.value);
+    } else if (k === "enabled") {
+      out[i].enabled = n.value === "true";
+    } else {
+      out[i][k] = n.value.trim();
+    }
+  });
+  return out;
+}
+
+function addAutoPool() {
+  autoPoolsDraft = collectAutoPools();
+  autoPoolsDraft.push(Object.assign({}, AUTO_POOL_DEFAULT));
+  renderAutoPools();
+}
+
+function removeAutoPool(i) {
+  autoPoolsDraft = collectAutoPools();
+  autoPoolsDraft.splice(i, 1);
+  renderAutoPools();
+}
 const DYNAMIC_SORT_DEFAULT = {enabled: false, window_minutes: 30, health_high: 95,
   health_low: 70, lead_ratio: 0.2, rebalance_cooldown: 300,
   observation_every: 5, quiet_freeze: true, preferred_models: []};
@@ -1786,6 +1904,7 @@ async function loadConfig() {
     channelsDraft = (configData.channels || []).map(c => JSON.parse(JSON.stringify(c)));
     modelPoolDraft = (configData.model_pool || []).map(c => JSON.parse(JSON.stringify(c)));
     autoRouterDraft = JSON.parse(JSON.stringify(configData.auto_router || AUTO_ROUTER_DEFAULT));
+    autoPoolsDraft = (configData.auto_pools || []).map(p => JSON.parse(JSON.stringify(p)));
 
     // 全局设置
     $("cfg-keys").value = (configData.keys || []).join(", ");
@@ -1797,6 +1916,7 @@ async function loadConfig() {
     $("cfg-admin-pwd").value = "";
     const p = configData.pool || {};
     $("cfg-fail-threshold").value = p.fail_threshold ?? 3;
+    $("cfg-same-channel-retries").value = p.same_channel_retries ?? 1;
     $("cfg-cooldown").value = p.cooldown ?? 300;
     $("cfg-half-open").value = p.half_open_probes ?? 1;
     $("cfg-affinity").value = p.affinity_window ?? 15;
@@ -1842,6 +1962,7 @@ async function loadConfig() {
     renderChannelList();
     renderResourcePool();
     renderAutoRouter();
+    renderAutoPools();
     cancelEdit();
   } catch (e) {
     toast("加载配置失败: " + e.message, true);
@@ -2640,6 +2761,10 @@ function buildConfigPayload() {
     },
     pool: {
       fail_threshold: parseInt($("cfg-fail-threshold").value) || 3,
+      same_channel_retries: (() => {
+        const v = parseInt($("cfg-same-channel-retries").value, 10);
+        return Math.max(0, Math.min(5, Number.isFinite(v) ? v : 1));
+      })(),
       cooldown: parseInt($("cfg-cooldown").value) || 300,
       half_open_probes: parseInt($("cfg-half-open").value) || 1,
       affinity_window: parseFloat($("cfg-affinity").value) ?? 15,
@@ -2648,6 +2773,7 @@ function buildConfigPayload() {
     channels: channelsDraft || [],
     model_pool: modelPoolDraft || [],
     auto_router: autoRouterDraft,
+    auto_pools: collectAutoPools(),
     health_check: {
       enabled: $("cfg-hc-enabled").value === "true",
       interval: Math.max(10, parseInt($("cfg-hc-interval").value) || 30),

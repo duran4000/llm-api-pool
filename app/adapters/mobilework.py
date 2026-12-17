@@ -20,7 +20,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from base import Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED
+from base import (Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED,
+                  upstream_error_text)
 
 # 官方平台「消耗明细」的请求ID就是网关的 x-msg-id：MobileWork 引擎插件写这个头，
 # 本地模型代理原样转发给网关，网关按它聚合 token。经中转调用时此前没带这个头，
@@ -269,12 +270,13 @@ class MobileWorkAdapter(Adapter):
                     raise UpstreamError(
                         UPSTREAM_UNAVAILABLE,
                         "上游 MobileWork 返回 HTTP %s（重试后）：%s"
-                        % (exc2.code, detail[:400]),
+                        % (exc2.code, upstream_error_text(detail, 400)),
                         status=exc2.code)
             else:
                 raise UpstreamError(
                     UPSTREAM_UNAVAILABLE,
-                    "上游 MobileWork 返回 HTTP %s：%s" % (exc.code, detail[:400]),
+                    "上游 MobileWork 返回 HTTP %s：%s"
+                    % (exc.code, upstream_error_text(detail, 400)),
                     status=exc.code)
         except urllib.error.URLError as exc:
             raise UpstreamError(
@@ -288,7 +290,7 @@ class MobileWorkAdapter(Adapter):
             detail = result.decode("utf-8", "replace") if not stream else ""
             raise UpstreamError(
                 UPSTREAM_UNAVAILABLE, "上游 MobileWork 返回 HTTP %s：%s"
-                % (status, detail[:500]), status=status)
+                % (status, upstream_error_text(detail, 500)), status=status)
 
         if stream:
             def gen():

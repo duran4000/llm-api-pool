@@ -12,7 +12,8 @@ from pathlib import Path
 
 import requests  # curl_cffi.requests（兼容 requests API，支持 impersonate）
 
-from base import Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED
+from base import (Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED,
+                  upstream_error_message)
 from config_paths import logs_dir
 
 # 全局开关：是否在转发前补齐历史里缺失的 reasoning_content。
@@ -198,7 +199,7 @@ class OfficialAdapter(Adapter):
             kind = UPSTREAM_UNAVAILABLE if resp.status_code >= 500 \
                 or resp.status_code in (401, 403, 429) else UPSTREAM_REJECTED
             raise UpstreamError(
-                kind, err.get("error", {}).get("message") or str(err),
+                kind, upstream_error_message(err),
                 status=resp.status_code, payload=err)
 
         if stream:

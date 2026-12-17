@@ -275,19 +275,21 @@ def admin_overview(request: Request):
         dynamic_view["tiers"] = tiers
 
     router = pool.auto_router
-    if router.enabled:
+    virtual_rows = []
+    for vr in pool.virtual_routers():
         candidates = list(dict.fromkeys(
-            p for _, provs in router._candidate_specs() for p in provs))
-        pool_models.insert(0, {
-            "id": router.id,
+            p for _, provs in vr._candidate_specs() for p in provs))
+        virtual_rows.append({
+            "id": vr.id,
             "providers": candidates,
             "available_providers": [cid for cid in candidates
                                     if _provider_state(cid) == "ok"],
             "provider_states": {cid: _provider_state(cid) for cid in candidates},
             "enabled": True,
             "virtual": True,
-            "strategy": router.strategy,
+            "strategy": vr.strategy,
         })
+    pool_models = virtual_rows + pool_models
 
     ledger = getattr(request.app.state, "token_ledger", None)
     token_history = ledger.snapshot() if ledger is not None else {
@@ -301,10 +303,12 @@ def admin_overview(request: Request):
         "adapters": adapters,
         "recent": recent.snapshot(limit=200),
         "pool": {"fail_threshold": pool.fail_threshold, "cooldown": pool.cooldown,
-                 "prefer_official": pool.prefer_official},
+                 "prefer_official": pool.prefer_official,
+                 "same_channel_retries": getattr(pool, "same_channel_retries", 1)},
         "model_pool": pool_models,
         "provider_runtime": runtime,
         "auto_router": router.describe(),
+        "auto_pools": [r.describe() for r in pool.auto_pools],
         "health_check": pool.health_monitor.describe() if pool.health_monitor else None,
         "model_health": mh.describe() if mh is not None else None,
         "quiet_hours": describe_quiet(request.app.state.config),

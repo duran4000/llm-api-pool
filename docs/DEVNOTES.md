@@ -220,7 +220,10 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
 **auto 模式**（默认）：产出「待尝试通道链」：
 1. `available(model)` 过滤出**启用 + 熔断放行 + 支持该模型**的通道，按优先级排序；
 2. 会话亲和命中则把首选通道提到链首；
-3. 路由层在链上逐个尝试，失败按 3.2 分类决定是否继续切下一个。
+3. 路由层在链上逐个尝试，失败按 3.2 分类决定是否继续切下一个；每个候选先做
+   `pool.same_channel_retries`（默认 1）次同通道重试（仅 `UPSTREAM_UNAVAILABLE` 且非
+   `no_breaker`），初始链耗尽后再按 `auto_router.ordered_entries` 规则懒加载回退候选
+   （见 3.14）。4xx `UPSTREAM_REJECTED` 不重试不轮换，直接 400。
 
 ### 3.5 会话亲和（common.py `SessionAffinity`）
 
@@ -234,7 +237,8 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
 同一供应商换成另一个模型。命中即续期；只有该组合下架/熔断/模态不匹配才允许换，
 换成功后路由层重新钉住新组合。流水线的 `亲和：m@cid` / `亲和失效：m@cid` 可在
 「最近请求」里看到。`SessionAffinity.get(key, window=...)` 支持按调用覆盖窗口，
-普通模型的 15s 亲和不受影响。
+普通模型的 15s 亲和不受影响。多个虚拟地址池共用一张亲和表，虚拟池的 key 为
+`池ID|client_ip`（内置池仍是 `auto-router|client_ip`，老配置兼容），各池互不串模型。
 
 ### 3.6 模型路由与「同 id 不同提供商」
 
@@ -249,10 +253,11 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
 - `/v1/models` 对多提供商共有的 id，保留裸 id（走 auto）+ 为每个通道生成一个
   `id@cid` 变体（`channel`/`owned_by` 标 cid）；单通道模型不产生变体。
   例：`deepseek-chat`、`deepseek-chat@web`、`deepseek-chat@official`。
-- 请求 `model="deepseek-chat@official"` = 强制走 official 通道，语义等同
-  `pool_channel`：**绕过熔断、直达目标、失败不降级**。路由层把 body 的 model
-  清洗成裸名再交给适配器（上游不认后缀）；亲和键用原始带后缀的 model，
-  与裸模型的亲和隔离。
+- 请求 `model="deepseek-chat@official"` = 强制优先走 official 通道，语义等同
+  `pool_channel`：**初始候选绕过熔断、直达目标**；该候选先做同通道重试，重试耗尽后
+  按 3.14 的轮换规则回退到其它可用模型（有可用模型时对话继续，全部失败才报错）。
+  路由层把 body 的 model 清洗成裸名再交给适配器（上游不认后缀），回退候选改回其真实
+  模型名并去掉 `pool_channel`；亲和键用原始带后缀的 model，与裸模型的亲和隔离。
 - 解析由 `common.parse_model_ref()` 完成（只切最后一个 `@`）；`@` 后的 cid
   必须命中池内启用通道且支持该裸模型，否则 400（`unknown_channel` /
   `model_not_supported`）；与显式 `pool_channel` 冲突返回 `channel_conflict`。
@@ -375,11 +380,63 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
   每个候选真实模型都来自池内登记。
 - 路由层：`chat_completions()` 先判 `is_virtual()`，用 `auto_router.build_chain()`
   得到 `chain` 与平行的 `chain_models`；调用适配器时按候选把 body.model 换成真实模型。
+  每个候选同样享有 `pool.same_channel_retries` 次同通道重试；因链上已包含全部候选，
+  虚拟模型不再额外加载回退候选（`_allow_fallback=False`），避免重复整轮。
   应答头 `X-Bridge-Virtual-Model` / `X-Bridge-Resolved-Model` 标明落点；
   管理页「最近请求」也显示 `auto-router → 真实模型@供应商`。
 - 虚拟模型不能与池内真实模型重名（配置校验拦截），也不能同时带 `pool_channel`
   （400 `channel_conflict`）；要固定供应商直接用 `模型@供应商`。
 - 管理页「虚拟自动模型」卡片可配启用/ID/策略/轮换范围/候选；供应商改名时同步候选引用。
+- 自定义虚拟地址池见 §3.8.1（功能相同，可同时配置多个独立对外 ID）。
+
+### 3.8.1 自定义虚拟地址池 auto_pools（2026-12-18 新增）
+
+内置 `auto-router` 只有一个对外虚拟模型 ID。本轮新增 `config.auto_pools`（数组），
+可配置**任意多个**自定义虚拟地址池；每个池的功能与 auto-router 完全相同，但有
+自己独立的对外模型 ID、策略、轮换范围、亲和窗口与候选模型列表。客户端在
+`/v1/models` 看到这些 ID（如 `coding-pool`、`cheap-pool`），选择一个即按该池规则
+从池内登记的真实模型中挑选/轮换。目的：把「模型选择策略」按用途分组固化，
+Trae 侧只需切换模型 ID，无需改中转配置。
+
+- **配置段**：`auto_pools: [{enabled, id, strategy, rotation_scope, affinity_window,
+  candidates:[{model, providers:[cid]}]}, ...]`。全部字段语义与 `auto_router` 一致；
+  `candidates` 留空 = 用资源池全部模型（按池内顺序）。`config.example.json` 有示例
+  （`coding-pool`，默认停用）。内置 `auto_router` 段保留不变，老配置零改动。
+- **校验**（`config_editor._validate_virtual_pool` 公共函数，`_validate_auto_router`
+  与 `_validate_auto_pools` 共用）：对外 ID 全局唯一——不能与资源池真实模型重名、
+  不能与内置 auto_router 重名、池间不能重名；候选项的 providers 必须是已知通道；
+  自定义池必须自带非空 id（不回落默认值）。缺省 `auto_pools` = 空数组。
+- **池对象**（`app/auto_router.py` 的 `AutoRouter` 类，未改结构）：`ChannelPool.__init__`
+  新增 `auto_pools_config`，构造 `pool.auto_pools: [AutoRouter, ...]`；保留 `pool.auto_router`
+  作为内置池。新增两个入口：
+  - `pool.virtual_routers()`：返回全部**启用**的池（内置在前，自定义按配置顺序）；
+  - `pool.virtual_router(model)`：按对外 ID 找到对应池，非虚拟模型返回 None。
+  `AutoRouter.build_chain()` 的会话亲和 key 从硬编码 `auto-router|ip` 改为
+  `<池ID>|ip`——多个池共用 `pool._affinity` 表，不加前缀会互相串模型；内置池 ID
+  仍是 `auto-router`，旧亲和值继续命中。
+- **路由层**（`app/routes.py`）：`chat_completions()` 用 `pool.virtual_router(raw_model)`
+  替代 `pool.auto_router.is_virtual()`，选路与 `X-Bridge-Resolved-Model` 等响应头沿用
+  既有逻辑（见 §3.8、§3.14）；`_CandidatePlanner` 新增 `router` 字段，回退候选按该池
+  的 `ordered_entries` 取（虚拟链已含全部候选，仍 `_allow_fallback=False`，不重复整轮）。
+  `aggregate_models()` 用 `_virtual_model_entries(pool)` 一次列出全部启用虚拟池，
+  停用的不暴露；兼容没有 `virtual_routers` 方法的老池对象（只列内置池）。
+- **管理接口**：`GET /admin/api/overview` 的 `model_pool` 首位插入全部虚拟池行；
+  `auto_router` 字段保留（内置池 describe），新增 `auto_pools: [describe, ...]`。
+  `pool.snapshot()`（`/v1/status`）同样新增 `auto_pools`。
+- **管理页**：「虚拟自动模型」卡片后新增「自定义虚拟地址池」卡片，列表式增删，
+  每池含启用/对外 ID/策略/轮换范围/亲和窗口（分钟）/候选模型（逗号分隔），
+  字段与内置池一致。前端 `autoPoolsDraft` 草稿：`renderAutoPools()` 渲染、
+  `collectAutoPools()` 从 `data-pi/data-k` 属性收集、`addAutoPool()/removeAutoPool()`
+  增删；`loadConfig()` 回显、`buildConfigPayload()` 提交 `auto_pools`。CRLF 格式保持。
+- **配置热重载**：`app.build_channel_pool()` 传 `auto_pools_config=config.get("auto_pools")`，
+  保存配置即生效，无需重启（与内置池一致）。
+
+**实测/回归**：新增 `tests/test_auto_pools.py`（36 PASS）：配置校验（缺省空数组、
+合法多池、与真实模型/内置池/池间重名、未知供应商、缺 id、非数组）、多池持有与
+按 ID 查找、`/v1/models` 暴露全部启用池、各池独立候选与 round_robin、亲和隔离
+（同 client 不同池钉不同模型）、HTTP 端到端（自定义池 ID 解析为真实模型并带
+resolved 头）、`pool_channel` 冲突 400、老池对象兼容、snapshot 含全部池。
+全部 43 套测试逐一运行通过（含原 42 套无回归）。
 
 ### 3.9 MobileWork preflight 自适应（mobilework.py）
 
@@ -1374,6 +1431,120 @@ JWK 转密钥：把 `d/x/y` 解成整数，`(x,y)` 构造公钥，
   `tests/test_chain_fail_trace.py`（6 PASS），全套 16/16 测试文件通过。**改动需重启进程才生效**——
   未重启期间服务仍在跑旧代码，日志不会出现新行，不能据此判定「没有失败」。
 
+### 3.14 上游不可用重试 + 跨通道轮换 + 流式慢路径保活（2026-12-17 新增）
+
+**背景**：Trae 报 `模型服务商暂时不可用 (4028) Connection timeout (HTTP Status: 500)`。
+旧链路对新候选只调用一次，上游 120s 超时、HTTP 5xx、连接失败都会直接落到下一个通道；
+若初始链只有一个通道（如 `deepseek-v4.1-flash@zhanlu` 单通道 `attempted=['zhanlu']`），
+一次偶发超时就把错误抛回 Trae，任务中断需要人工「继续」。目标：**只要还有可用模型，
+对话自动继续；全部候选都失败才把错误返回客户端**。
+
+**路由编排（`routes.py`）**：
+
+- `_CandidatePlanner` 把「初始链」与「回退候选」统一成候选流：
+  - 初始链来自 `pool.build_chain()` 或虚拟 `auto_router.build_chain()`（`chain` + `chain_models`）；
+  - 初始链耗尽后**懒加载** `pool.fallback_candidates(exclude_pairs=已试, client_ip, body)`，
+    内部调 `auto_router.ordered_entries()`——即按轮换/动态排序/优先模型/资源池/provider
+    顺序/熔断/可用性/模态过滤后的完整候选顺序；
+  - 已试 `(模型, cid)` 对不重复；虚拟 `auto-router` 的链已含全部候选，`_allow_fallback=False`
+    不回退（避免重复整轮）；`@cid` / `pool_channel` 强制候选之后仍可回退到其它可用模型。
+- `_attempt_candidates()` 遍历候选，**每个候选先做 `planner.retry_limit` 次同通道重试**：
+  - 重试上限来自 `pool.same_channel_retries`（配置 `pool.same_channel_retries`，默认 **1**，
+    校验与 `ChannelPool.__init__` 均 clamp 到 0–5；管理页「上游不可用重试次数」可改）；
+  - **只有 `_is_retryable_error(exc)`（`kind == UPSTREAM_UNAVAILABLE`）且非 `no_breaker` 才重试**；
+  - `UPSTREAM_REJECTED`（4xx / 请求本身非法）不重试、不轮换，直接 400（`type=exc.kind`，
+    带 `attempted` 与 `resolved`）；
+  - `RISK_COOLDOWN` / `SOFT_ERROR` 不重试，直接按熔断规则走下一个候选；
+  - 适配器抛出未归类 `Exception` 包装成 `UPSTREAM_UNAVAILABLE`，可重试；
+  - `no_breaker` 瞬态超时（Kilo `zhanlu_kilo` 的超时带 `no_breaker=True`）：不重试、
+    不计熔断、写入 `transient_failed`，同通道其余模型候选照旧 `transient_skip`；
+  - 每次尝试都 `adapter.record(False, error=..., latency=...)`（成功率会略降，属实记录）；
+  - 重试失败写 trace `chain_fail_trace`，`phase="attempt_retry"`、`will_switch=True`；
+    只有重试耗尽才 `pool.record_failure(adapter, exc)` **一次**（不计多次熔断）；
+  - 成功：`pool.record_success(adapter)`、`pool.pin_key(...)`（虚拟钉 `(模型, cid)`，
+    其余钉 `cid`）；回退成功时 `source != via` 自动写 `fallback_from=via`。
+- 全部候选耗尽 → 502 `{"error":{"message":"所有可用通道均失败：…","type":"all_upstreams_failed",
+  "attempted":[…],"resolved":…}}`。
+- 回退候选调用 body：`dict(call_body)` 改 `model` 为候选真实模型并 `pop("pool_channel")`；
+  `resolved = "模型@cid"` 写入响应头 `X-Bridge-Resolved-Model` 与最近请求 `resolved`。
+- 熔断：初始链里 `@cid`/`pool_channel` 强制候选绕过熔断；**回退候选一律遵守熔断与半开探针**
+  （`(not forced or is_fallback) and not pool.breaker_allow(cid)`）。
+
+**流式请求（`stream=true`）的两段式返回**：
+
+- `STREAM_ACQUIRE_GRACE = 20.0` 秒宽限内完成首个成功/失败判定：保持旧语义——非流式结果
+  包装成 `StreamingResponse` 转发，4xx 400 / 全失败 502 仍返回 JSON 状态码；命中
+  `zhanlu_kilo` 仍走 `_zhanlu_stream_with_heartbeat()`（心跳/abort/进度逻辑未动）。
+- 超过宽限仍未拿到可用结果：立即返回 **200 SSE**，先由 `slow_gen()` 每
+  `ZHANLU_HEARTBEAT_INTERVAL`（15s）发 `: ping
+
+` 保活（远小于 Trae ~90s 读超时）；
+  - 后台任务完成后按 outcome 续流：`ok` → `_relay_stream_chunks()` 逐块转发
+    （`iterate_in_threadpool` 读取适配器结果，记忆 usage/输出速度/`adapter.record(True)`/
+    最近请求/trace）；`kilo_stream` → 转调 `_zhanlu_stream_with_heartbeat` 并逐帧透传；
+    `error` → 发流内 `data: {"error":{message,type,resolved?}}
+
+` + `data: [DONE]
+
+`；
+  - **重试/轮换成功后对客户端完全透明**——客户端只看到延迟略增的同一个流；
+  - 客户端取消：`CancelledError` 时 `_discard_outcome(task)` 取消未完成任务并关闭未消费的
+    上游迭代器（避免线程/连接泄漏）；`slow_gen_guarded` 的 finally 也兜底丢弃。
+  - 慢路径响应头在首字节前已发送，`X-Bridge-Source` 固定为 `auto`（真实来源在流内成功
+    后写入最近请求 `source`/`resolved`，不再回头改头）。
+- 未改动 `_zhanlu_stream_with_heartbeat` 本体；`tests/test_zhanlu_kilo_*.py` 的源码文本
+  断言与行为断言全部保留通过。
+
+**直连错误文本可读化（`adapters/zhanlu.py`）**：上游 5xx 可能返回扁平 JSON
+`{"errorMessage":"backend  response timeout","errorCode":"M01C005",...}`（无嵌套 `error`）。
+新增 `_error_message(err)`：优先 `error.message`（或 `error` 为字符串），其次
+`errorMessage`/`message`（有 `errorCode` 时组成 `上游错误 M01C005：…`），兜底 `str(err)[:200]`。
+状态判定不变：`status in (401,403,429) or status >= 500` → `UPSTREAM_UNAVAILABLE`，
+其余非 200 → `UPSTREAM_REJECTED`。
+
+**配置/界面**：`config_editor.validate_config` 增 `pool.same_channel_retries`
+（缺省 1、范围 0–5、非法报错含字段名）；`app.py::build_channel_pool` 传给
+`ChannelPool(..., same_channel_retries=…)`；`admin_routes` overview 的 `pool` 返回该值；
+管理页「通道配置 → 池子」新增数字输入「上游不可用重试次数（同通道，0 关闭）」，
+hint 写明「超时/5xx/连接失败时先在同通道重试；仍失败则按轮换规则换下一个模型继续试，
+全部失败才返回错误」；`config.example.json` 的 `pool` 增 `"same_channel_retries": 1`。
+实际运行配置在 `%APPDATA%\llm-api-pool\config.json`，缺省该键时校验/构建自动按 1 处理。
+
+**2026-12-18 端到端模拟（真实 uvicorn + 假上游，独立端口 18103）发现并修复**：
+
+1. **非 zhanlu 通道的扁平错误文本**：`official` 适配器 5xx 仍把 dict 原样 str() 写进
+   「所有可用通道均失败：{...}」。错误解析抽成 `base.upstream_error_message()` /
+   `base.upstream_error_text()`（嵌套 `error.message` → 扁平 `errorMessage`+`errorCode`
+   → 截断文本），`official` / `mobilework` / `zhanlu_kilo` / `zhanlu`（保留 `_error_message`
+   别名）统一走同一份；模拟里全失败提示从 `{'errorMessage': …}` 变为
+   `上游错误 M01C005：backend  response timeout`。
+2. **401/403/429 不再同通道重试**：`_is_retryable_error` 排除 `status in (401,403,429)`——
+   鉴权失败/限流/额度耗尽重试同一通道无意义，直接换候选（429 仍按 `UPSTREAM_UNAVAILABLE`
+   计熔断）。`UPSTREAM_UNAVAILABLE` 且非这些状态码的 5xx/超时/连接失败才重试。
+3. **慢路径首帧即 `: ping`**：原实现要等 `STREAM_ACQUIRE_GRACE(20s) + 心跳间隔(15s)` 才发
+   第一帧（实测首字节 35.1s）；现在进入 `slow_gen()` 立即 yield 一帧 `: ping`，首字节
+   固定为 20s 整，之后每 15s 一帧。
+4. **流式中途断流不再吞错误**：`_relay_stream_chunks` 捕获上游迭代器中途异常——
+   `adapter.record(False)`、最近请求记失败（不再走 finally 误记成功），并向已打开的流
+   补发 `data: {"error":{message,type:"upstream_unavailable",resolved?}}` + `[DONE]`，
+   客户端看到明确错误而不是被 ASGI 掐断连接。已转发部分内容保留（中途断流仍不换通道，
+   见已知限制）。
+
+**测试**：新增 `tests/test_route_retry_rotation.py`（65 PASS，含 R11 401/403/429 不重试、
+A2 公共错误文本解析 + official 假上游扁平 502、R12 流式中途断流 error 帧/失败记账）：
+`_CandidatePlanner` 顺序/懒加载/
+去重/虚拟不回退；R1 首次 5xx 重试成功 200；R2 两次 5xx 轮换下一模型成功且 `resolved`/
+`fallback_from` 正确；R3 全失败 502 `attempted==["a","b"]` 且各只计 1 次熔断；R4 4xx 直接 400
+不重试不轮换；R5 `retries=0` 直接轮换；R6 `no_breaker` 不重试不计熔断；R7 `@cid` 失败耗尽后
+回退且回退 body 去掉 `pool_channel`；R8 虚拟候选每个仍同通道重试一次；R9 流式慢路径
+`STREAM_ACQUIRE_GRACE=0.15` / `ZHANLU_HEARTBEAT_INTERVAL=0.2` 先发 `: ping` 再续流成功；
+R10 流式全失败返回 200 + 流内 `error` + `[DONE]`；A1 `zhanlu._error_message` 三种输入；
+C1 配置默认值/0 保留/99→5/-1 报错。全套 42 个测试脚本通过。
+
+**已知取舍**：① 慢路径 HTTP 已是 200，全失败错误只在流内（Trae 是否按流内 error 展示
+待实网验证）；② `fallback_candidates` 在 `round_robin` 策略下调 `ordered_entries` 会推进
+一次游标（可接受）；③ 流式**已开始转发**后中途断流仍不自动切换（见第 9 节）。
+
 ---
 
 ## 4. 配置体系（config_editor.py）
@@ -1406,7 +1577,8 @@ JWK 转密钥：把 `d/x/y` 解成整数，`(x,y)` 构造公钥，
   "public_prefixes": ["/v1/", "/healthz"],     // 非本机访问白名单；/admin 仅本机
   "pool": {
     "fail_threshold": 3, "cooldown": 300, "half_open_probes": 1,
-    "affinity_window": 15, "prefer_official": false
+    "affinity_window": 15, "prefer_official": false,
+    "same_channel_retries": 1                   // 上游不可用同通道重试次数，0–5，默认 1
   },
   "health_check": {                            // 供应商可达性监测
     "enabled": true, "interval": 30,
@@ -1487,7 +1659,12 @@ JWK 转密钥：把 `d/x/y` 解成整数，`(x,y)` 构造公钥，
 | GET | `/healthz` | 否 | 健康检查 |
 | GET | `/` | 否 | 服务信息 |
 
-响应头约定：`X-Bridge-Source`（实际通道）、`X-Bridge-Via`（选定通道）。
+响应头约定：`X-Bridge-Source`（实际通道）、`X-Bridge-Via`（选定通道）、
+`X-Bridge-Resolved-Model`（虚拟模型或回退候选的实际落点 `模型@通道`，普通请求仅在
+回退成功或虚拟模型时出现）、`X-Bridge-Virtual-Model`（虚拟 auto 请求）、
+`X-Output-Tps`（非流式成功时的输出速度）。`stream=true` 超过
+`STREAM_ACQUIRE_GRACE`（20s）仍在重试/轮换时，HTTP 先回 200 SSE 并以 `: ping` 保活，
+`X-Bridge-Source` 固定为 `auto`。
 
 ### 5.2 管理（仅本机，非本机一律 404/403）
 
@@ -1809,7 +1986,11 @@ C:\Python314\python.exe tests\test_client_origin.py   # 9 PASS（本机进程名
 C:\Python314\python.exe tests\test_model_health.py    # 63 PASS（清单核对/成功率/探测默认关/探失败拦截/冷却/对外列表/健康度/响应耗时/安静时段）
 C:\Python314\python.exe tests\test_quiet_gate.py     # 18 PASS（跨天/多区间/边界/坏配置按未启用/describe）
 C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/token用量核验/缓存/force/web跳过/URL回退/只收URL标记/失败不误判）
+C:\Python314\python.exe tests\test_route_retry_rotation.py # 65 PASS（上游不可用同通道重试/跨通道轮换回退/4xx直达/熔断计数/虚拟与@cid/流式慢路径保活/中途断流/错误文本解析/配置默认值）
 ```
+
+> 完整清单：`tests/` 现有 **42** 个 `test_*.py`，2026-12-17 全量逐一运行通过；
+> 新增回归见 `test_route_retry_rotation.py`（3.14）。
 
 > 必须用 `C:\Python314\python.exe`（带 fastapi 等依赖）。
 
@@ -1837,6 +2018,9 @@ C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/
 ## 9. 已知限制 / 待办
 
 - 流式中途断流：已记录指标，不自动切换（避免误判）；可手动改成半开切换。
+  （2026-12-17：**尚未开始转发前**的同通道重试与跨通道轮换已实现，见 3.14；已开始向
+  客户端转发后的中途断流仍不切换。流式慢路径在 20s 宽限后先回 200 SSE 保活。
+  2026-12-18：中途断流现在会补发流内 error 帧 + `[DONE]` 并按失败记账，见 3.14。）
 - ~~`/v1/models` 同 id 多提供商不可见~~ → 已用 `model@cid` 消歧语法解决（见 3.6）。
 - `prefer_official` 字段预留，当前选路未实际使用。
 - factory.py 预留 `openai` 通道 kind，尚未实现。
@@ -1893,3 +2077,6 @@ C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/
   否则旧进程退出前把内存旧配置写回，回滚新值（这次踩过）。
 - `tray.py` 健康/管理 URL 用 `_client_host()` 把 `0.0.0.0` 归一到 `127.0.0.1`。
 - 测试新增 `tests/test_admin_auth.py` 25 PASS；全套 37+34+22+34+25=152 PASS。
+
+- 2026-12-18：新增自定义虚拟地址池 `auto_pools`，`tests/test_auto_pools.py` 36 PASS；
+  全套 43 套测试逐一运行全部通过（`test_auto_router` 75 PASS 无回归）。

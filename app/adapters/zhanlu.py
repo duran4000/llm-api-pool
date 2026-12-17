@@ -19,6 +19,7 @@ import time
 
 from base import (
     Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED,
+    upstream_error_message as _error_message,
 )
 from zhanlu_auth import ZhanluDirectAuth, DirectAuthError
 
@@ -37,6 +38,8 @@ _CONTEXT_DEFAULT = 1048576
 _META_TIMEOUT = 20.0
 
 
+# 旧调用点兼容：解析实现已抽到 base.upstream_error_message（official/mobilework/
+# zhanlu_kilo 共用同一份可读错误解析）；保留模块级别名，测试与内部调用不受影响。
 class ZhanluAdapter(Adapter):
     kind = "zhanlu"
 
@@ -237,7 +240,7 @@ class ZhanluAdapter(Adapter):
                 err = json.loads(raw)
             except Exception:
                 err = {}
-            msg = (err.get("error") or {}).get("message") or str(err)[:200]
+            msg = _error_message(err)
             kind = UPSTREAM_UNAVAILABLE if status in (401, 403, 429) or status >= 500 \
                 else UPSTREAM_REJECTED
             raise UpstreamError(kind, msg, status=status, payload=err)

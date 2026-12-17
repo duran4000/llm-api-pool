@@ -296,7 +296,9 @@ class AutoRouter:
         if not entries:
             return {"ok": False, "error": "虚拟模型 %s 没有可用候选（资源池为空或全部熔断）" % self.id,
                     "error_type": "no_available_channel", "routing": trace}
-        key = "auto-router|%s" % (client_ip or "")
+        # 会话亲和 key 带上池 id：多个虚拟地址池共用同一张亲和表，
+        # 不加前缀会互相串模型。内置池 id 仍是 auto-router，旧配置兼容。
+        key = "%s|%s" % (self.id, client_ip or "")
         # 会话亲和：钉的是「模型 + 供应商」，不只是供应商。动态排序可能把
         # 同一供应商下的另一个模型排到前面，只钉供应商挡不住同会话换模型。
         # 钉住的候选已不在列表里（下架/熔断/模态不匹配）才允许换，成功时

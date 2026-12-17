@@ -15,10 +15,10 @@ from pathlib import Path
 
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
-from starlette.concurrency import run_in_threadpool
+from starlette.concurrency import run_in_threadpool, iterate_in_threadpool
 
 from auto_router import request_modalities, has_data_uri_image
-from base import UpstreamError
+from base import UpstreamError, UPSTREAM_UNAVAILABLE
 from client_origin import RESOLVER as DEFAULT_ORIGIN_RESOLVER
 from common import estimate_tokens, MODEL_CID_SEP, parse_model_ref
 from config_paths import logs_dir
@@ -36,6 +36,13 @@ log = logging.getLogger("pool.routes")
 # 不会污染对话历史与 token 统计），socket 有字节即可重置客户端读超时。
 ZHANLU_HEARTBEAT_INTERVAL = 15          # 秒；15s 一帧，远小于 90s 读超时
 ZHANLU_HEARTBEAT_FRAME = b": ping\n\n"  # SSE 注释帧，OpenAI 客户端忽略但不计时超时
+
+# 非 zhanlu_kilo 流式请求：先同步等待候选结果最多这么多秒再决定响应形态。
+# 宽限内完成 -> 保持既有状态码语义（4xx 400 / 全失败 502）；超过宽限 -> 先返回
+# SSE 响应（200），流内每 ZHANLU_HEARTBEAT_INTERVAL 秒发 : ping 保活，期间后台
+# 继续做同通道重试与轮换回退，命中可用模型后无缝续流（避免 Trae ~90s 读超时 4028）。
+# 20s 远小于 Trae 约 90s 客户端读超时，又足以覆盖大多数上游快速失败/短响应。
+STREAM_ACQUIRE_GRACE = 20.0
 
 # 静默期「有效 data: 帧」保活（方案 B）。2026-12-15 实测：Trae 云端对长时间无
 # 有效 SSE 事件的 round 有 ~300s 看门狗，到点会原样重放整条请求（两次重放分别
@@ -115,8 +122,392 @@ def _diag_reasoning_content(body, error, resolved=""):
         pass
 
 
+def _is_retryable_error(exc):
+    """上游不可用错误（超时/5xx/连接失败）可在同通道再重试；4xx/401/403/429 不重试。"""
+    if getattr(exc, "kind", "") != UPSTREAM_UNAVAILABLE:
+        return False
+    # 鉴权失败（401/403）与限流/额度（429）在同通道重试没有意义，直接换候选。
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and status in (401, 403, 429):
+        return False
+    return True
+
+
+class _CandidatePlanner:
+    """候选尝试编排：初始链 → 同候选重试 → 轮换其它模型回退。
+
+    - 初始链按 build_chain 结果（显式 @通道/资源池/虚拟 auto）逐个产生候选；
+    - 同一候选失败且属上游不可用，可在同通道重试 retry_limit 次（池配置
+      same_channel_retries，默认 1）；
+    - 初始链耗尽后，若不是虚拟 auto（其链已含全部候选），按 auto_router 的
+      轮换/动态排序规则从资源池取其它模型候选（排除已尝试过的 模型@供应商），
+      保证「还有可用模型时对话自动续上」；
+    - 显式 @通道 的强制语义只作用于链首初始候选；回退候选仍遵守熔断/可用性。
+    """
+    def __init__(self, pool, chain, chain_models, base_model, is_virtual=False,
+                 client_ip="", body=None, allow_fallback=True, router=None):
+        self.pool = pool
+        self.router = router
+        self.queue = []
+        for idx, adapter in enumerate(chain or []):
+            model = chain_models[idx] if idx < len(chain_models or []) else base_model
+            self.queue.append({"model": model, "adapter": adapter,
+                               "fallback": False})
+        self._seen = {(str(c["model"]), str(c["adapter"].cid))
+                      for c in self.queue}
+        self._idx = 0
+        self._fallback_loaded = False
+        self._allow_fallback = bool(allow_fallback) and not is_virtual
+        self._client_ip = client_ip or ""
+        self._body = body
+        try:
+            self.retry_limit = max(0, int(getattr(pool, "same_channel_retries", 1)))
+        except (TypeError, ValueError):
+            self.retry_limit = 1
+
+    def _load_fallback(self):
+        self._fallback_loaded = True
+        if not self._allow_fallback:
+            return
+        fn = getattr(self.pool, "fallback_candidates", None)
+        if not callable(fn):
+            return
+        try:
+            extra = fn(list(self._seen), client_ip=self._client_ip,
+                       body=self._body, router=self.router) or []
+        except Exception:  # noqa: BLE001 回退候选异常不能影响主链路
+            extra = []
+        for model, adapter in extra:
+            pair = (str(model), str(getattr(adapter, "cid", "")))
+            if pair in self._seen:
+                continue
+            self._seen.add(pair)
+            self.queue.append({"model": str(model), "adapter": adapter,
+                               "fallback": True})
+
+    def next_candidate(self):
+        if self._idx >= len(self.queue):
+            if self._fallback_loaded:
+                return None
+            self._load_fallback()
+        if self._idx >= len(self.queue):
+            return None
+        cand = self.queue[self._idx]
+        self._idx += 1
+        return cand
+
+    def __iter__(self):
+        """按尝试顺序逐个产出候选（初始链 → 懒加载的轮换回退候选）。"""
+        while True:
+            cand = self.next_candidate()
+            if cand is None:
+                return
+            yield cand
+
+
+def _candidate_body(call_body, attempt_model, is_fallback, is_virtual):
+    """构造某候选的实际请求体：虚拟/回退候选要换成真实模型名并去掉强制通道。"""
+    if not is_virtual and not is_fallback:
+        return call_body
+    body = dict(call_body)
+    body["model"] = attempt_model
+    if is_fallback:
+        body.pop("pool_channel", None)
+    return body
+
+
+def _handle_attempt_failure(pool, adapter, exc, cid, attempt_model, resolved,
+                            attempted, transient_failed, latency, retries_left):
+    """一次候选尝试失败后的统一处置（非流式/流式编排共用口径）。
+
+    返回 (action, uexc, should_switch)：
+      retry   上游不可用（超时/5xx/连接失败）且仍有同通道重试额度；不计熔断
+      reject  请求本身问题（4xx），立即回给客户端，不重试不切换
+      next    候选最终失败：计熔断/瞬态标记后切下一候选（含轮换回退）
+    """
+    if not isinstance(exc, UpstreamError):
+        exc = UpstreamError(UPSTREAM_UNAVAILABLE, "%r" % exc)
+    adapter.record(False, error=exc.message, latency=latency)
+    no_breaker = bool(getattr(exc, "no_breaker", False))
+    if _is_retryable_error(exc) and not no_breaker and retries_left > 0:
+        # 同通道再试一次：暂不计熔断/不切候选，仅留 trace 便于事后统计重试效果。
+        _diag_chain_fail(cid, attempt_model, exc.kind, exc.message,
+                         latency, True, attempted, resolved, phase="attempt_retry")
+        return "retry", exc, True
+    should_switch = pool.record_failure(adapter, exc)
+    # 瞬态超时：记下通道，后续同通道的模型候选直接跳过，避免串行干等。
+    if getattr(exc, "no_breaker", False):
+        transient_failed.add(cid)
+    _diag_chain_fail(cid, attempt_model, exc.kind, exc.message,
+                     latency, should_switch, attempted, resolved)
+    if not should_switch:
+        return "reject", exc, False
+    return "next", exc, True
+
+
+def _with_resolved(base_headers, resolved):
+    """应答头补 X-Bridge-Resolved-Model：虚拟模型 / 轮换回退落到真实模型时写明落点。"""
+    headers = dict(base_headers or {})
+    if resolved:
+        headers["X-Bridge-Resolved-Model"] = resolved
+    return headers
+
+
+async def _attempt_candidates(pool, planner, call_body, body, is_virtual, forced,
+                              key, log_recent, origin, stream):
+    """按候选编排尝试：初始链 → 同通道重试 → 轮换回退（资源池其它模型）。
+
+    返回结果描述字典：
+      {"kind": "ok", adapter/cid/attempt_model/resolved/result/usage/t0/latency}
+      {"kind": "kilo_stream", ...}     流式命中 zhanlu_kilo，交心跳 helper 处理
+      {"kind": "error", status, content, headers, error, etype, resolved}
+    失败时日志（_log_recent / _diag_*）已在此处落盘，调用方只负责构造响应。
+    """
+    attempted = []
+    transient_failed = set()
+    last_err = None
+    last_resolved = ""
+
+    def _fail_outcome(status, etype, message, *, cid=None, resolved=""):
+        content = {"error": {"message": message, "type": etype,
+                             "attempted": attempted}}
+        if resolved:
+            content["error"]["resolved"] = resolved
+        return {"kind": "error", "status": status, "content": content,
+                "headers": {"X-Bridge-Source": cid or "none"},
+                "error": message, "etype": etype, "resolved": resolved}
+
+    for cand in planner:
+        adapter = cand["adapter"]
+        cid = adapter.cid
+        attempt_model = cand["model"]
+        is_fallback = bool(cand.get("fallback"))
+        attempt_body = _candidate_body(call_body, attempt_model, is_fallback,
+                                       is_virtual)
+        resolved = ("%s%s%s" % (attempt_model, MODEL_CID_SEP, cid)
+                    if (is_virtual or is_fallback) else "")
+        if resolved:
+            last_resolved = resolved
+        # 瞬态超时（上游卡死）后同一通道的其余模型候选不再逐个等 timeout：
+        # zl.exe serve 卡死是通道级故障，换 modelID 只是再干等一个 90s（诊断已
+        # 证实 glm-5.3 / v4.1-flash / glm-5.3-flash 接连卡满，合计 270s， Trae
+        # 客户端早超时断开）。跳过但记一条 trace，便于观察。
+        if cid in transient_failed:
+            attempted.append(cid)
+            _diag_chain_fail(cid, attempt_model, "transient_skip",
+                             "通道 %s 上一模型刚超时，跳过同通道其余候选" % cid,
+                             0.0, True, attempted, resolved)
+            continue
+        # 人工指定通道（pool_channel）绕过熔断判断：运维显式选择，可用于探测恢复
+        # 回退候选（轮换出的其它模型）不是人工指定，仍遵守熔断/半开探针。
+        if (not forced or is_fallback) and not pool.breaker_allow(cid):
+            attempted.append(cid)
+            last_err = "通道 %s 熔断中" % cid
+            _diag_chain_fail(cid, attempt_model, "breaker_open", last_err,
+                             0.0, True, attempted, resolved)
+            continue
+        attempted.append(cid)
+        retries_left = planner.retry_limit
+        while True:
+            t0 = time.time()
+            # zhanlu(Kilo) 长任务保活：只此通道 + 流式请求启用。Kilo 一次性返回完整
+            # JSON，agent 执行期间链路静默会让 Trae 约 90s 读超时先断开（4028）。
+            # 心跳帧为 SSE 注释，不污染正文/token 统计；其他通道走下面的原路径。
+            if stream and getattr(adapter, "kind", "") == "zhanlu_kilo":
+                return {"kind": "kilo_stream", "adapter": adapter,
+                        "attempt_body": attempt_body,
+                        "attempt_model": attempt_model, "cid": cid,
+                        "resolved": resolved, "t0": t0, "pool": pool,
+                        "key": key, "is_virtual": is_virtual,
+                        "log_recent": log_recent, "origin": origin}
+            try:
+                # 适配器全是同步 requests 调用：放进线程池，避免多个 agent 并发时
+                # 阻塞事件循环（否则 /admin、/healthz 会被一个慢上游卡住）。
+                chat_kwargs = {"stream": stream}
+                if getattr(adapter, "kind", "") == "zhanlu_kilo":
+                    chat_kwargs["origin"] = origin
+                result, out_model, usage = await run_in_threadpool(
+                    adapter.chat, attempt_body, **chat_kwargs)
+            except Exception as exc:  # noqa: BLE001 上游/适配器异常统一分类处置
+                latency = time.time() - t0
+                action, uexc, _ = _handle_attempt_failure(
+                    pool, adapter, exc, cid, attempt_model, resolved,
+                    attempted, transient_failed, latency, retries_left)
+                last_err = uexc.message
+                if action == "retry":
+                    # 上游不可用（超时/5xx/连接失败）：同通道再试一次，不计熔断
+                    retries_left -= 1
+                    continue
+                if action == "reject":
+                    # 请求本身问题（4xx）：切通道无意义，直接回
+                    _diag_reasoning_content(body, uexc.message, resolved)
+                    log_recent(cid, False, error=uexc.message,
+                               latency=latency, resolved=resolved)
+                    return _fail_outcome(400, uexc.kind, uexc.message,
+                                         cid=cid, resolved=resolved)
+                break  # 候选最终失败：计熔断/瞬态后切下一候选
+            # 成功：熔断复位 + 会话亲和钉住。虚拟 auto 模型钉「本轮真实模型 +
+            # 供应商」，否则动态排序在同会话里仍能换成同一供应商的另一个模型。
+            pool.record_success(adapter)
+            pool.pin_key(key, (attempt_model, cid) if is_virtual else cid)
+            return {"kind": "ok", "adapter": adapter, "cid": cid,
+                    "attempt_model": attempt_model, "resolved": resolved,
+                    "result": result, "out_model": out_model,
+                    "usage": usage or {}, "t0": t0,
+                    "latency": max(0.0, time.time() - t0)}
+
+    # 所有通道都失败
+    _diag_reasoning_content(body, last_err, last_resolved)
+    log_recent("none", False, error=last_err, latency=0.0,
+               resolved=last_resolved)
+    return _fail_outcome(502, "all_upstreams_failed",
+                         "所有可用通道均失败：%s" % last_err,
+                         resolved=last_resolved)
+
+
+async def _relay_stream_chunks(outcome, body, log_recent):
+    """流式转发选中上游的 SSE 帧，同时抓 usage 并记录统计（非 Kilo 流式共用）。"""
+    adapter = outcome["adapter"]
+    cid = outcome["cid"]
+    resolved = outcome["resolved"]
+    t0 = outcome["t0"]
+    usage = outcome.get("usage") or {}
+    result = outcome["result"]
+    # 流式响应要边转发边从上游 SSE 里抓 usage：OpenAI 兼容流会在
+    # 结束帧带 usage，web 适配器也会自己发一帧。之前流式分支没记
+    # token，管理页最近请求与总览统计全是 0（非流式正常）。
+    usage_seen = {
+        "prompt_tokens": usage.get("prompt_tokens") or 0,
+        "completion_tokens": usage.get("completion_tokens") or 0,
+    }
+    completion_parts = []
+    reasoning_parts = []  # 时序诊断：累计流里的 reasoning_content 增量
+    # 输出速度窗口：首个有效输出增量 → 末个有效输出增量。
+    t_first_out = [None]
+    t_last_out = [None]
+    buf = b""
+    recorded = [False]
+    try:
+        async for chunk in iterate_in_threadpool(result):
+            # chunk 可能是 bytes（official/mobilework 透传）或 str（web），
+            # 解析用字节副本，转发仍用原始 chunk 不改变输出类型。
+            buf += chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                text = line.strip()
+                if not text.startswith(b"data:"):
+                    continue
+                payload = text[5:].strip()
+                if not payload or payload == b"[DONE]":
+                    continue
+                try:
+                    obj = json.loads(payload)
+                except Exception:
+                    continue
+                u = obj.get("usage") or {}
+                if u.get("prompt_tokens") is not None:
+                    usage_seen["prompt_tokens"] = u["prompt_tokens"]
+                if u.get("completion_tokens") is not None:
+                    usage_seen["completion_tokens"] = u["completion_tokens"]
+                # 没有 usage 帧时用于本地估算，不影响转发内容
+                has_delta = False
+                for choice in obj.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    if delta.get("content"):
+                        completion_parts.append(delta["content"])
+                        has_delta = True
+                    # 只累计文本型 rc 增量；content 片段用于指纹配对。
+                    # 不记正文到磁盘，仅内存累计后算 hash。
+                    if isinstance(delta.get("reasoning_content"), str):
+                        if delta["reasoning_content"]:
+                            has_delta = True
+                        reasoning_parts.append(delta["reasoning_content"])
+                if has_delta:
+                    now_out = time.time()
+                    if t_first_out[0] is None:
+                        t_first_out[0] = now_out
+                    t_last_out[0] = now_out
+            yield chunk
+    except Exception as exc:  # noqa: BLE001 上游流中途断开：按失败记账并在流内报错
+        # 已开始转发后无法再换通道（见 DEVNOTES 3.14 已知取舍），但必须给客户端
+        # 一个明确的 error 帧 + [DONE]，而不是让 ASGI 直接掐断；同时不能把这次
+        # 请求误记为成功（旧实现 finally 会无条件 record(True)）。
+        elapsed = max(0.0, time.time() - t0)
+        msg = "上游流中断：%r" % exc
+        try:
+            adapter.record(False, error=msg, latency=elapsed)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            log_recent(cid, False, error=msg, latency=elapsed, resolved=resolved)
+        except Exception:  # noqa: BLE001
+            pass
+        recorded[0] = True
+        err = {"error": {"message": msg, "type": "upstream_unavailable"}}
+        if resolved:
+            err["error"]["resolved"] = resolved
+        yield ("data: %s\n\n" % json.dumps(err, ensure_ascii=False)).encode("utf-8")
+        yield b"data: [DONE]\n\n"
+    finally:
+        if not recorded[0]:
+            estimated = False
+            if (not usage_seen["prompt_tokens"]
+                    and not usage_seen["completion_tokens"]):
+                # 有些上游/代理即使收到 include_usage 也不发统计帧；
+                # 用请求messages+工具与回复增量做兜底估算，管理页标「≈」。
+                try:
+                    prompt_src = [body.get("messages") or []]
+                    if body.get("tools"):
+                        prompt_src.append(body["tools"])
+                    usage_seen["prompt_tokens"] = estimate_tokens(
+                        json.dumps(prompt_src, ensure_ascii=False))
+                    usage_seen["completion_tokens"] = estimate_tokens(
+                        "".join(completion_parts))
+                    estimated = True
+                except Exception:
+                    pass
+            if t_last_out[0] is not None:
+                # 短回复可能全落在一帧里：从请求发出到末个输出增量计时，
+                # 才能把上游生成时间算进来；否则只看增量窗口会接近 0。
+                gen_sec = max(0.0, t_last_out[0] - t0)
+            else:
+                gen_sec = max(0.0, time.time() - t0)
+            output_tps = _output_tps(usage_seen["completion_tokens"], gen_sec)
+            adapter.record(True, latency=gen_sec,
+                           prompt_tokens=usage_seen["prompt_tokens"],
+                           completion_tokens=usage_seen["completion_tokens"])
+            log_recent(cid, True,
+                       prompt=usage_seen["prompt_tokens"],
+                       completion=usage_seen["completion_tokens"],
+                       latency=gen_sec, resolved=resolved,
+                       estimated=estimated,
+                       msg_id=usage.get("_msg_id") or "",
+                       output_tps=output_tps)
+            # 时序诊断：本轮送出去的 assistant 指纹 + rc 长度。
+            # 用 content 拼回文本（多段）与空 tool_calls 算指纹，
+            # 与下一轮客户端发回的历史消息配对。
+            try:
+                rc_trace.record(RC_TRACE_PATH, {
+                    "phase": "out", "ts": time.time(),
+                    "time": time.strftime("%H:%M:%S"),
+                    "fp": rc_trace.fingerprint("".join(completion_parts)),
+                    "rc_len": sum(len(x) for x in reasoning_parts),
+                    "resolved": str(resolved or "")[:120],
+                })
+            except Exception:  # noqa: BLE001
+                pass
+            recorded[0] = True
+        # 关闭上游迭代器（HTTP 响应/生成器），客户端断开或流结束时释放连接。
+        closer = getattr(result, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001 清理失败不影响统计
+                pass
+
+
 def _diag_chain_fail(cid, attempt_model, kind, error, latency, will_switch,
-                     attempted, resolved=""):
+                     attempted, resolved="", phase="attempt_fail"):
     """候选通道调用失败时落盘原始原因，供降级事后定位。
 
     此前只有「降级自 X」的标记、没有 X 为什么失败——失败分支只记熔断计数，
@@ -124,7 +515,7 @@ def _diag_chain_fail(cid, attempt_model, kind, error, latency, will_switch,
     """
     try:
         chain_fail_trace.record(
-            CHAIN_FAIL_PATH, phase="attempt_fail", cid=cid,
+            CHAIN_FAIL_PATH, phase=phase, cid=cid,
             attempt_model=str(attempt_model or "")[:120],
             resolved=str(resolved or "")[:120], kind=str(kind or "")[:80],
             error=str(error or ""), latency=round(latency or 0.0, 2),
@@ -679,8 +1070,7 @@ def aggregate_models(pool) -> list:
                     item["context_length"] = entry["context_length"]
                     item["context_source"] = "measured"
                 merged.append(item)
-        virtual = _virtual_model_entry(pool)
-        return ([virtual] if virtual else []) + merged
+        return _virtual_model_entries(pool) + merged
 
     # 兼容模式（资源池未配置）：裸 id + 多供应商时生成 @cid 变体
     merged = []
@@ -696,30 +1086,46 @@ def aggregate_models(pool) -> list:
                 variant["owned_by"] = cid
                 variant["channel"] = cid
                 merged.append(variant)
-    virtual = _virtual_model_entry(pool)
-    return ([virtual] if virtual else []) + merged
+    return _virtual_model_entries(pool) + merged
 
 
-def _virtual_model_entry(pool):
-    """虚拟 auto 模型的对外描述：不属于任何供应商，由服务端自动选路。"""
-    router = getattr(pool, "auto_router", None)
-    if not router or not router.enabled or not router._candidate_specs():
-        return None
-    out = {
-        "id": router.id,
-        "object": "model",
-        "created": 0,
-        "owned_by": "llm-api-pool",
-        "channel": None,
-        "virtual": True,
-        "description": "虚拟自动模型：按后台策略从资源池挑选/轮换真实模型",
-    }
-    # 虚拟模型可能落到池中任一模型；对外报实测窗口的最小值时才不会误导客户端。
+def _virtual_model_entries(pool):
+    """全部启用的虚拟地址池对外描述（内置 auto_router + 自定义池）。"""
+    routers = getattr(pool, "virtual_routers", None)
+    routers = routers() if callable(routers) else []
+    if not routers:
+        # 兼容未挂载 virtual_routers 的老池对象
+        legacy = getattr(pool, "auto_router", None)
+        routers = [legacy] if legacy is not None else []
+    # 虚拟池可能落到池中任一模型；对外报实测窗口最小值才不会误导客户端。
     measured = [int(x["context_length"]) for x in (getattr(pool, "model_pool", {}) or {}).values()
                 if isinstance(x, dict) and str(x.get("context_length") or "").isdigit()]
-    if measured:
-        out["context_length"] = min(measured)
-        out["context_source"] = "measured-min"
+    min_ctx = min(measured) if measured else None
+    out = []
+    seen = set()
+    for router in routers:
+        if not getattr(router, "enabled", False):
+            continue
+        try:
+            specs = router._candidate_specs()
+        except Exception:  # noqa: BLE001 选路配置异常不该挡住模型列表
+            specs = []
+        if not specs or router.id in seen:
+            continue
+        seen.add(router.id)
+        entry = {
+            "id": router.id,
+            "object": "model",
+            "created": 0,
+            "owned_by": "llm-api-pool",
+            "channel": None,
+            "virtual": True,
+            "description": "虚拟地址池：按该池策略从登记模型中挑选/轮换真实模型",
+        }
+        if min_ctx is not None:
+            entry["context_length"] = min_ctx
+            entry["context_source"] = "measured-min"
+        out.append(entry)
     return out
 
 
@@ -768,9 +1174,11 @@ async def chat_completions(request: Request):
     pool = request.app.state.pool
 
     raw_model = (body.get("model") or "").strip()
-    # 虚拟 auto 模型：不绑定任何供应商，由服务端按后台策略从资源池挑真实模型。
-    # 它自身不参与 (模型, 供应商) 白名单校验；每个候选真实模型都来自池内登记。
-    is_virtual = pool.auto_router.is_virtual(raw_model)
+    # 虚拟地址池：内置 auto_router + 自定义池，按对外模型 ID 找对应池。
+    # 池不绑定供应商，由服务端按该池策略/候选从资源池挑真实模型；
+    # 它自身不参与 (模型, 供应商) 白名单校验，候选都来自池内登记。
+    virtual_router = pool.virtual_router(raw_model)
+    is_virtual = virtual_router is not None
     if is_virtual:
         explicit = (body.get("pool_channel") or "").strip()
         if explicit:
@@ -780,7 +1188,7 @@ async def chat_completions(request: Request):
                           "type": "channel_conflict"},
             }, headers={"X-Bridge-Source": "none"})
             return _cors(resp)
-        chain_decision = pool.auto_router.build_chain(client_ip, body=body)
+        chain_decision = virtual_router.build_chain(client_ip, body=body)
         base_model, cid_hint = "", None
     else:
         # 解析 "model@cid"：显式指定该模型走哪个通道（多提供商同 id 消歧）。
@@ -996,249 +1404,174 @@ async def chat_completions(request: Request):
         except Exception:
             pass
 
-    # 在链上逐个尝试（带熔断记录 / 降级）
-    attempted = []
-    transient_failed = set()   # 瞬态超时过的通道：同通道换模型重试无意义，跳过
-    last_err = None
-    last_resolved = ""
-    resolved = ""  # 保证 _log_recent 在循环外调用时也能取到值
-    for idx, adapter in enumerate(chain):
-        cid = adapter.cid
-        attempt_model = chain_models[idx] if idx < len(chain_models) else base_model
-        attempt_body = call_body
-        if is_virtual:
-            attempt_body = dict(call_body)
-            attempt_body["model"] = attempt_model
-        resolved = "%s%s%s" % (attempt_model, MODEL_CID_SEP, cid) if is_virtual else ""
-        if resolved:
-            virtual_headers["X-Bridge-Resolved-Model"] = resolved
-            last_resolved = resolved
-        # 瞬态超时（上游卡死）后同一通道的其余模型候选不再逐个等 timeout：
-        # zl.exe serve 卡死是通道级故障，换 modelID 只是再干等一个 90s（诊断已
-        # 证实 glm-5.3 / v4.1-flash / glm-5.3-flash 接连卡满，合计 270s， Trae
-        # 客户端早超时断开）。跳过但记一条 trace，便于观察。
-        if cid in transient_failed:
-            attempted.append(cid)
-            _diag_chain_fail(cid, attempt_model, "transient_skip",
-                             "通道 %s 上一模型刚超时，跳过同通道其余候选" % cid,
-                             0.0, True, attempted, resolved)
-            continue
-        # 人工指定通道（pool_channel）绕过熔断判断：运维显式选择，可用于探测恢复
-        if not forced and not pool.breaker_allow(cid):
-            attempted.append(cid)
-            last_err = "通道 %s 熔断中" % cid
-            _diag_chain_fail(cid, attempt_model, "breaker_open", last_err,
-                             0.0, True, attempted, resolved)
-            continue
-        attempted.append(cid)
-        t0 = time.time()
-        # zhanlu(Kilo) 长任务保活：只此通道 + 流式请求启用。Kilo 一次性返回完整
-        # JSON，agent 执行期间链路静默会让 Trae 约 90s 读超时先断开（4028）。
-        # 心跳帧为 SSE 注释，不污染正文/token 统计；其他通道完全走下面的原路径。
-        if stream and getattr(adapter, "kind", "") == "zhanlu_kilo":
-            return await _zhanlu_stream_with_heartbeat(
-                adapter, attempt_body, attempt_model, cid, resolved,
-                virtual_headers, body, t0, pool, key, is_virtual, _log_recent,
-                origin=origin)
+    # 候选编排：初始链 → 同通道重试（上游不可用）→ 轮换回退（资源池其它模型）。
+    # 同通道重试次数由 pool.same_channel_retries 控制（默认 1 次）；全部候选
+    # 都失败才把错误返回客户端，期间有可用模型则对话自动续上。
+    planner = _CandidatePlanner(
+        pool, chain, chain_models, base_model, is_virtual=is_virtual,
+        client_ip=client_ip, body=body, router=virtual_router)
+    acq_task = asyncio.ensure_future(_attempt_candidates(
+        pool, planner, call_body, body, is_virtual, forced, key,
+        _log_recent, origin, stream))
+
+    def _stream_headers(source, outcome=None):
+        headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Bridge-Source": source,
+            "X-Bridge-Via": via,
+            "Access-Control-Allow-Origin": "*",
+        }
+        if outcome is not None and outcome.get("resolved"):
+            headers["X-Bridge-Resolved-Model"] = outcome["resolved"]
+        headers.update(virtual_headers)
+        return headers
+
+    def _kilo_response(outcome):
+        return _zhanlu_stream_with_heartbeat(
+            outcome["adapter"], outcome["attempt_body"],
+            outcome["attempt_model"], outcome["cid"], outcome["resolved"],
+            _with_resolved(virtual_headers, outcome["resolved"]), body,
+            outcome["t0"], outcome["pool"], outcome["key"],
+            outcome["is_virtual"], outcome["log_recent"], origin=origin)
+
+    def _stream_error_frames(outcome):
+        err = {"message": outcome.get("error") or "上游失败",
+               "type": outcome.get("etype") or "all_upstreams_failed"}
+        if outcome.get("resolved"):
+            err["resolved"] = outcome["resolved"]
+        yield ("data: %s\n\n" % json.dumps({"error": err}, ensure_ascii=False)).encode("utf-8")
+        yield b"data: [DONE]\n\n"
+
+    def _discard_outcome(task):
+        """流式慢路径被取消/中断时收尾：未完成的编排任务取消，已拿到但未消费的上游迭代器关闭。"""
         try:
-            # 适配器全是同步 requests 调用：放进线程池，避免多个 agent 并发时
-            # 阻塞事件循环（否则 /admin、/healthz 会被一个慢上游卡住）。
-            chat_kwargs = {"stream": stream}
-            if getattr(adapter, "kind", "") == "zhanlu_kilo":
-                chat_kwargs["origin"] = origin
-            result, out_model, usage = await run_in_threadpool(
-                adapter.chat, attempt_body, **chat_kwargs)
-            # 成功：熔断复位 + 会话亲和钉住。虚拟 auto 模型钉「本轮真实模型 +
-            # 供应商」，否则动态排序在同会话里仍能换成同一供应商的另一个模型。
-            pool.record_success(adapter)
-            pool.pin_key(key, (attempt_model, cid) if is_virtual else cid)
-            latency = time.time() - t0
-            if stream:
-                # 流式响应要边转发边从上游 SSE 里抓 usage：OpenAI 兼容流会在
-                # 结束帧带 usage，web 适配器也会自己发一帧。之前流式分支没记
-                # token，管理页最近请求与总览统计全是 0（非流式正常）。
-                usage_seen = {
-                    "prompt_tokens": usage.get("prompt_tokens") or 0,
-                    "completion_tokens": usage.get("completion_tokens") or 0,
-                }
-                completion_parts = []
-                reasoning_parts = []  # 时序诊断：累计流里的 reasoning_content 增量
-                # 输出速度窗口：首个有效输出增量 → 末个有效输出增量。
-                t_first_out = [None]
-                t_last_out = [None]
-                buf = b""
+            if not task.done():
+                task.cancel()
+                return
+            if task.cancelled() or task.exception() is not None:
+                return
+            oc = task.result()
+        except Exception:  # noqa: BLE001
+            return
+        if oc.get("kind") == "ok":
+            closer = getattr(oc.get("result"), "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001
+                    pass
 
-                def relay(recorded=[False]):
-                    nonlocal buf
-                    try:
-                        for chunk in result:
-                            # chunk 可能是 bytes（official/mobilework 透传）或 str（web），
-                            # 解析用字节副本，转发仍用原始 chunk 不改变输出类型。
-                            buf += chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
-                            while b"\n" in buf:
-                                line, buf = buf.split(b"\n", 1)
-                                text = line.strip()
-                                if not text.startswith(b"data:"):
-                                    continue
-                                payload = text[5:].strip()
-                                if not payload or payload == b"[DONE]":
-                                    continue
-                                try:
-                                    obj = json.loads(payload)
-                                except Exception:
-                                    continue
-                                u = obj.get("usage") or {}
-                                if u.get("prompt_tokens") is not None:
-                                    usage_seen["prompt_tokens"] = u["prompt_tokens"]
-                                if u.get("completion_tokens") is not None:
-                                    usage_seen["completion_tokens"] = u["completion_tokens"]
-                                # 没有 usage 帧时用于本地估算，不影响转发内容
-                                has_delta = False
-                                for choice in obj.get("choices") or []:
-                                    delta = choice.get("delta") or {}
-                                    if delta.get("content"):
-                                        completion_parts.append(delta["content"])
-                                        has_delta = True
-                                    # 只累计文本型 rc 增量；content 片段用于指纹配对。
-                                    # 不记正文到磁盘，仅内存累计后算 hash。
-                                    if isinstance(delta.get("reasoning_content"), str):
-                                        if delta["reasoning_content"]:
-                                            has_delta = True
-                                        reasoning_parts.append(delta["reasoning_content"])
-                                if has_delta:
-                                    now_out = time.time()
-                                    if t_first_out[0] is None:
-                                        t_first_out[0] = now_out
-                                    t_last_out[0] = now_out
-                            yield chunk
-                    finally:
-                        if not recorded[0]:
-                            estimated = False
-                            if (not usage_seen["prompt_tokens"]
-                                    and not usage_seen["completion_tokens"]):
-                                # 有些上游/代理即使收到 include_usage 也不发统计帧；
-                                # 用请求messages+工具与回复增量做兜底估算，管理页标「≈」。
-                                try:
-                                    prompt_src = [body.get("messages") or []]
-                                    if body.get("tools"):
-                                        prompt_src.append(body["tools"])
-                                    usage_seen["prompt_tokens"] = estimate_tokens(
-                                        json.dumps(prompt_src, ensure_ascii=False))
-                                    usage_seen["completion_tokens"] = estimate_tokens(
-                                        "".join(completion_parts))
-                                    estimated = True
-                                except Exception:
-                                    pass
-                            if t_last_out[0] is not None:
-                                # 短回复可能全落在一帧里：从请求发出到末个输出增量计时，
-                                # 才能把上游生成时间算进来；否则只看增量窗口会接近 0。
-                                gen_sec = max(0.0, t_last_out[0] - t0)
-                            else:
-                                gen_sec = max(0.0, time.time() - t0)
-                            output_tps = _output_tps(usage_seen["completion_tokens"], gen_sec)
-                            adapter.record(True, latency=gen_sec,
-                                           prompt_tokens=usage_seen["prompt_tokens"],
-                                           completion_tokens=usage_seen["completion_tokens"])
-                            _log_recent(cid, True,
-                                        prompt=usage_seen["prompt_tokens"],
-                                        completion=usage_seen["completion_tokens"],
-                                        latency=gen_sec, resolved=resolved,
-                                        estimated=estimated,
-                                        msg_id=usage.get("_msg_id") or "",
-                                        output_tps=output_tps)
-                            # 时序诊断：本轮送出去的 assistant 指纹 + rc 长度。
-                            # 用 content 拼回文本（多段）与空 tool_calls 算指纹，
-                            # 与下一轮客户端发回的历史消息配对。
-                            try:
-                                rc_trace.record(RC_TRACE_PATH, {
-                                    "phase": "out", "ts": time.time(),
-                                    "time": time.strftime("%H:%M:%S"),
-                                    "fp": rc_trace.fingerprint("".join(completion_parts)),
-                                    "rc_len": sum(len(x) for x in reasoning_parts),
-                                    "resolved": str(resolved or "")[:120],
-                                })
-                            except Exception:  # noqa: BLE001
-                                pass
-                            recorded[0] = True
-
-                headers = {
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering": "no",
-                    "X-Bridge-Source": cid,
-                    "X-Bridge-Via": via,
-                    "Access-Control-Allow-Origin": "*",
-                }
-                headers.update(virtual_headers)
-                resp = StreamingResponse(relay(), media_type="text/event-stream",
-                                         headers=headers)
-                return resp
-            output_tps = _output_tps(usage.get("completion_tokens"), latency)
-            adapter.record(True, latency=latency,
-                           prompt_tokens=usage.get("prompt_tokens"),
-                           completion_tokens=usage.get("completion_tokens"))
-            _log_recent(cid, True,
-                        prompt=usage.get("prompt_tokens") or 0,
-                        completion=usage.get("completion_tokens") or 0,
-                        latency=latency, resolved=resolved,
-                        msg_id=usage.get("_msg_id") or "",
-                        output_tps=output_tps)
-            try:
-                _msg = ((result or {}).get("choices") or [{}])[0].get("message") or {}
-                _v = rc_trace.response_view(_msg)
-                rc_trace.record(RC_TRACE_PATH, {
-                    "phase": "out", "ts": time.time(),
-                    "time": time.strftime("%H:%M:%S"),
-                    "fp": _v["fp"], "rc_len": _v["rc_len"],
-                    "resolved": str(resolved or "")[:120],
-                })
-            except Exception:  # noqa: BLE001
-                pass
-            headers = {"X-Bridge-Source": cid, "X-Bridge-Via": via}
-            if output_tps > 0:
-                headers["X-Output-Tps"] = "%.1f" % output_tps
-            headers.update(virtual_headers)
-            resp = JSONResponse(content=result, headers=headers)
-            return _cors(resp)
-        except UpstreamError as exc:
-            adapter.record(False, error=exc.message, latency=time.time() - t0)
-            last_err = exc.message
-            should_switch = pool.record_failure(adapter, exc)
-            # 瞬态超时：记下通道，后续同通道的模型候选直接跳过，避免串行干等。
-            if getattr(exc, "no_breaker", False):
-                transient_failed.add(cid)
-            _diag_chain_fail(cid, attempt_model, exc.kind, exc.message,
-                             time.time() - t0, should_switch, attempted, resolved)
-            if not should_switch:
-                # 请求本身问题（4xx）：切通道无意义，直接回
-                _diag_reasoning_content(body, exc.message, resolved)
-                _log_recent(cid, False, error=exc.message,
-                            latency=time.time() - t0, resolved=resolved)
-                content = {"error": {"message": exc.message, "type": exc.kind,
-                                     "attempted": attempted}}
-                if resolved:
-                    content["error"]["resolved"] = resolved
-                resp = JSONResponse(status_code=400, content=content,
-                                    headers={"X-Bridge-Source": cid})
+    if stream:
+        # 给快速响应留宽限：宽限内完成就保持原有状态码语义；超过宽限先返回
+        # SSE 响应并在流内定时发 : ping 保活，后台继续重试/轮换，客户端不会
+        # 因为上游慢或超时（Trae ~90s 读超时）先断开。
+        done, _ = await asyncio.wait({acq_task}, timeout=STREAM_ACQUIRE_GRACE)
+        if done:
+            outcome = acq_task.result()
+            if outcome["kind"] == "kilo_stream":
+                return await _kilo_response(outcome)
+            if outcome["kind"] == "error":
+                resp = JSONResponse(status_code=outcome["status"],
+                                    content=outcome["content"],
+                                    headers=outcome["headers"])
                 return _cors(resp)
-        except Exception as exc:  # noqa: BLE001 适配器内部未归类异常
-            adapter.record(False, error="%r" % exc, latency=time.time() - t0)
-            last_err = "%r" % exc
-            fexc = UpstreamError("upstream_unavailable", "%r" % exc)
-            switch = pool.record_failure(adapter, fexc)
-            _diag_chain_fail(cid, attempt_model, fexc.kind, last_err,
-                             time.time() - t0, switch, attempted, resolved)
+            return StreamingResponse(
+                _relay_stream_chunks(outcome, body, _log_recent),
+                media_type="text/event-stream",
+                headers=_stream_headers(outcome["cid"], outcome))
 
-    # 所有通道都失败
-    _diag_reasoning_content(body, last_err, last_resolved)
-    _log_recent("none", False, error=last_err, latency=0.0, resolved=last_resolved)
-    content = {"error": {"message": "所有可用通道均失败：%s" % last_err,
-                         "type": "all_upstreams_failed", "attempted": attempted}}
-    if last_resolved:
-        content["error"]["resolved"] = last_resolved
-    resp = JSONResponse(status_code=502, content=content,
-                        headers={"X-Bridge-Source": "none"})
+        async def slow_gen():
+            task = acq_task
+            try:
+                # 进入慢路径立即发一帧 : ping（宽限到期即有首字节，约 20s 而非
+                # 宽限+心跳间隔 35s），把客户端读超时计时器尽早重置。
+                yield ZHANLU_HEARTBEAT_FRAME
+                while not task.done():
+                    await asyncio.wait({task}, timeout=ZHANLU_HEARTBEAT_INTERVAL)
+                    if not task.done():
+                        yield ZHANLU_HEARTBEAT_FRAME
+            except asyncio.CancelledError:
+                _discard_outcome(task)
+                raise
+            except Exception as exc:  # noqa: BLE001 兜底：编排异常也在流内报错
+                err = {"error": {"message": "%r" % exc,
+                                 "type": "upstream_unavailable"}}
+                yield ("data: %s\n\n" % json.dumps(err, ensure_ascii=False)).encode("utf-8")
+                yield b"data: [DONE]\n\n"
+                return
+            try:
+                outcome = task.result()
+            except Exception as exc:  # noqa: BLE001 编排任务异常（按上游不可用处理）
+                err = {"error": {"message": "%r" % exc,
+                                 "type": "upstream_unavailable"}}
+                yield ("data: %s\n\n" % json.dumps(err, ensure_ascii=False)).encode("utf-8")
+                yield b"data: [DONE]\n\n"
+                return
+            if outcome["kind"] == "kilo_stream":
+                resp = await _kilo_response(outcome)
+                async for frame in resp.body_iterator:
+                    yield frame
+                return
+            if outcome["kind"] == "error":
+                for frame in _stream_error_frames(outcome):
+                    yield frame
+                return
+            async for chunk in _relay_stream_chunks(outcome, body, _log_recent):
+                yield chunk
+
+        async def slow_gen_guarded():
+            try:
+                async for frame in slow_gen():
+                    yield frame
+            finally:
+                _discard_outcome(acq_task)
+
+        return StreamingResponse(
+            slow_gen_guarded(), media_type="text/event-stream",
+            headers=_stream_headers("auto"))
+
+    # 非流式：同步等待编排结果（状态码与旧行为一致：4xx 400 / 全失败 502）。
+    outcome = await acq_task
+    if outcome["kind"] == "error":
+        resp = JSONResponse(status_code=outcome["status"],
+                            content=outcome["content"],
+                            headers=outcome["headers"])
+        return _cors(resp)
+    adapter = outcome["adapter"]
+    cid = outcome["cid"]
+    resolved = outcome["resolved"]
+    usage = outcome.get("usage") or {}
+    latency = outcome["latency"]
+    output_tps = _output_tps(usage.get("completion_tokens"), latency)
+    adapter.record(True, latency=latency,
+                   prompt_tokens=usage.get("prompt_tokens"),
+                   completion_tokens=usage.get("completion_tokens"))
+    _log_recent(cid, True,
+                prompt=usage.get("prompt_tokens") or 0,
+                completion=usage.get("completion_tokens") or 0,
+                latency=latency, resolved=resolved,
+                msg_id=usage.get("_msg_id") or "",
+                output_tps=output_tps)
+    try:
+        _msg = ((outcome["result"] or {}).get("choices") or [{}])[0].get("message") or {}
+        _v = rc_trace.response_view(_msg)
+        rc_trace.record(RC_TRACE_PATH, {
+            "phase": "out", "ts": time.time(),
+            "time": time.strftime("%H:%M:%S"),
+            "fp": _v["fp"], "rc_len": _v["rc_len"],
+            "resolved": str(resolved or "")[:120],
+        })
+    except Exception:  # noqa: BLE001
+        pass
+    headers = {"X-Bridge-Source": cid, "X-Bridge-Via": via}
+    if output_tps > 0:
+        headers["X-Output-Tps"] = "%.1f" % output_tps
+    if resolved:
+        headers["X-Bridge-Resolved-Model"] = resolved
+    headers.update(virtual_headers)
+    resp = JSONResponse(content=outcome["result"], headers=headers)
     return _cors(resp)
-
 
 # ---------------------------------------------------------------- 根
 

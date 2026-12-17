@@ -44,7 +44,8 @@ import time
 import urllib.error
 import urllib.request
 
-from base import Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED
+from base import (Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED,
+                  upstream_error_text)
 from zhanlu_kilo_sessions import ACTIVE_SESSIONS, fingerprint, describe_request
 
 log = logging.getLogger("pool.zhanlu_kilo")
@@ -542,10 +543,12 @@ class ZhanluKiloAdapter(Adapter):
                 # 可能是旧进程换了密码，丢弃后下次重建
                 self._discard_server()
                 raise UpstreamError(UPSTREAM_UNAVAILABLE,
-                                    "Zhanlu serve 鉴权失败 HTTP %s：%s" % (exc.code, detail[:300]),
+                                    "Zhanlu serve 鉴权失败 HTTP %s：%s"
+                                    % (exc.code, upstream_error_text(detail, 300)),
                                     status=exc.code)
             raise UpstreamError(UPSTREAM_UNAVAILABLE,
-                                "Zhanlu serve 返回 HTTP %s：%s" % (exc.code, detail[:300]),
+                                "Zhanlu serve 返回 HTTP %s：%s"
+                                % (exc.code, upstream_error_text(detail, 300)),
                                 status=exc.code)
         except urllib.error.URLError as exc:
             self._discard_server()

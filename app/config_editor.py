@@ -356,62 +356,77 @@ def _validate_model_pool(raw_mp, channel_ids, errors, warnings):
     return out
 
 
-def _validate_auto_router(raw, channel_ids, pool_ids, errors, warnings):
-    """虚拟 auto 模型配置。老配置没有这一段时保持关闭，避免改变既有行为。"""
-    default = {"enabled": False, "id": DEFAULT_ID, "strategy": "priority",
+def _validate_virtual_pool(raw, label, channel_ids, pool_ids, reserved_ids,
+                           errors, warnings, default_id, required=False):
+    """单个虚拟地址池的公共校验，内置 auto_router 与自定义 auto_pools 共用。
+
+    label        错误信息前缀（auto_router / auto_pools[0]）
+    reserved_ids 已被其它虚拟池占用的对外 id（含内置池），用于查重
+    required     True 时 id 不能回落默认值（自定义池必须自己起名字）
+    """
+    default = {"enabled": False, "id": default_id, "strategy": "priority",
                "rotation_scope": "client", "affinity_window": DEFAULT_AFFINITY_WINDOW,
                "candidates": []}
     if raw is None:
         return default
     if not isinstance(raw, dict):
-        errors.append("auto_router 必须是对象")
+        errors.append("%s 必须是对象" % label)
         return default
 
-    mid = str(raw.get("id") or DEFAULT_ID).strip() or DEFAULT_ID
+    mid = str(raw.get("id") or "").strip() if required else \
+        (str(raw.get("id") or default_id).strip() or default_id)
+    if not mid:
+        errors.append("%s.id 不能为空" % label)
+        mid = default_id
     if not ID_RE.match(mid):
-        errors.append("auto_router.id 不合法（仅允许字母/数字/下划线/中划线，1-64 字符）")
+        errors.append("%s.id 不合法（仅允许字母/数字/下划线/中划线，1-64 字符）" % label)
     if mid in pool_ids:
         errors.append("虚拟模型 id %r 与资源池里的真实模型重名，请使用另一个名字" % mid)
+    if mid in reserved_ids:
+        errors.append("虚拟模型 id %r 与另一个虚拟地址池重名" % mid)
+    reserved_ids.add(mid)
 
     strategy = str(raw.get("strategy") or "priority").strip().lower()
     if strategy not in STRATEGIES:
-        warnings.append("auto_router.strategy %r 无效，已回落到 priority" % strategy)
+        warnings.append("%s.strategy %r 无效，已回落到 priority" % (label, strategy))
         strategy = "priority"
 
     scope = str(raw.get("rotation_scope") or "client").strip().lower()
     if scope not in ROTATION_SCOPES:
-        warnings.append("auto_router.rotation_scope %r 无效，已回落到 client" % scope)
+        warnings.append("%s.rotation_scope %r 无效，已回落到 client" % (label, scope))
         scope = "client"
 
     candidates, seen = [], set()
     raw_candidates = raw.get("candidates")
     if raw_candidates is not None:
         if not isinstance(raw_candidates, list):
-            errors.append("auto_router.candidates 必须是数组")
+            errors.append("%s.candidates 必须是数组" % label)
             raw_candidates = []
         for i, item in enumerate(raw_candidates):
             if not isinstance(item, dict):
-                errors.append("auto_router.candidates[%d] 必须是对象" % i)
+                errors.append("%s.candidates[%d] 必须是对象" % (label, i))
                 continue
             model = str(item.get("model") or "").strip()
             if not model:
-                errors.append("auto_router.candidates[%d] 缺少 model" % i)
+                errors.append("%s.candidates[%d] 缺少 model" % (label, i))
                 continue
             if model in seen:
-                warnings.append("虚拟 auto 候选项 %r 重复，已忽略后一条" % model)
+                warnings.append("虚拟池 %s 候选项 %r 重复，已忽略后一条" % (label, model))
                 continue
             seen.add(model)
             provs, seen_p = [], set()
             raw_provs = item.get("providers") or []
             if not isinstance(raw_provs, list):
-                errors.append("虚拟 auto 候选项 %r 的 providers 必须是数组" % model)
+                errors.append("虚拟池 %s 候选项 %r 的 providers 必须是数组"
+                              % (label, model))
                 raw_provs = []
             for cid in raw_provs:
                 cid = str(cid).strip()
                 if not cid or cid in seen_p:
                     continue
                 if cid not in channel_ids:
-                    errors.append("虚拟 auto 候选项 %r 引用了未知供应商 %r" % (model, cid))
+                    errors.append("虚拟池 %s 候选项 %r 引用了未知供应商 %r"
+                                  % (label, model, cid))
                     continue
                 provs.append(cid)
                 seen_p.add(cid)
@@ -421,9 +436,34 @@ def _validate_auto_router(raw, channel_ids, pool_ids, errors, warnings):
             "id": mid, "strategy": strategy, "rotation_scope": scope,
             "affinity_window": _coerce_float(raw.get("affinity_window"),
                                              DEFAULT_AFFINITY_WINDOW,
-                                             "auto_router.affinity_window",
+                                             "%s.affinity_window" % label,
                                              errors, minimum=0),
             "candidates": candidates}
+
+
+def _validate_auto_router(raw, channel_ids, pool_ids, reserved_ids,
+                          errors, warnings):
+    """内置虚拟 auto 模型。老配置没有这一段时保持关闭，避免改变既有行为。"""
+    return _validate_virtual_pool(raw, "auto_router", channel_ids, pool_ids,
+                                  reserved_ids, errors, warnings, DEFAULT_ID)
+
+
+def _validate_auto_pools(raw, channel_ids, pool_ids, reserved_ids,
+                         errors, warnings):
+    """自定义虚拟地址池数组：每个池都是一个独立对外模型 ID，配置同 auto_router。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        errors.append("auto_pools 必须是数组")
+        return []
+    out = []
+    for i, item in enumerate(raw):
+        label = "auto_pools[%d]" % i
+        pool = _validate_virtual_pool(item, label, channel_ids, pool_ids,
+                                      reserved_ids, errors, warnings,
+                                      "custom-pool-%d" % (i + 1), required=True)
+        out.append(pool)
+    return out
 
 
 def _validate_health_check(raw, errors):
@@ -596,6 +636,11 @@ def validate_config(raw, old_cfg=None) -> tuple:
     pool["affinity_window"] = _coerce_float(
         p.get("affinity_window"), 15.0, "pool.affinity_window", errors, minimum=0)
     pool["prefer_official"] = _coerce_bool(p.get("prefer_official", False))
+    # 上游不可用（超时/5xx/连接失败）同通道重试次数：默认 1 次（至少再试一次），
+    # 0 关闭；上限 5 防止单请求在上游无限打转。
+    pool["same_channel_retries"] = min(5, _coerce_int(
+        p.get("same_channel_retries"), 1, "pool.same_channel_retries", errors,
+        minimum=0))
     out["pool"] = pool
 
     # channels
@@ -640,10 +685,15 @@ def validate_config(raw, old_cfg=None) -> tuple:
     out["model_pool"] = _validate_model_pool(raw.get("model_pool"), channel_ids,
                                              errors, warnings)
 
-    # 虚拟 auto 模型：id 不能和池内真实模型重名，候选项只能引用已知供应商
+    # 虚拟地址池：内置 auto_router + 自定义 auto_pools，对外 id 全局唯一
+    real_model_ids = {m["id"] for m in out["model_pool"]}
+    reserved_ids = set()
     out["auto_router"] = _validate_auto_router(
-        raw.get("auto_router"), channel_ids,
-        {m["id"] for m in out["model_pool"]}, errors, warnings)
+        raw.get("auto_router"), channel_ids, real_model_ids,
+        reserved_ids, errors, warnings)
+    out["auto_pools"] = _validate_auto_pools(
+        raw.get("auto_pools"), channel_ids, real_model_ids,
+        reserved_ids, errors, warnings)
 
     # 主动可达性监测（定时 + 手工触发 + 不可达同步停用模型）
     out["health_check"] = _validate_health_check(raw.get("health_check"), errors)

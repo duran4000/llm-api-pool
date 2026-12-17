@@ -15,7 +15,8 @@
     "cooldown": 300,
     "half_open_probes": 1,
     "affinity_window": 15,
-    "prefer_official": false
+    "prefer_official": false,
+    "same_channel_retries": 1
   },
   "model_pool": [
     {
@@ -59,6 +60,18 @@
     "affinity_window": 600,
     "candidates": []
   },
+  "auto_pools": [
+    {
+      "enabled": false,
+      "id": "coding-pool",
+      "strategy": "priority",
+      "rotation_scope": "client",
+      "affinity_window": 600,
+      "candidates": [
+        {"model": "deepseek-chat", "providers": ["deepseek"]}
+      ]
+    }
+  ],
   "dynamic_sort": {
     "enabled": false,
     "window_minutes": 30,
