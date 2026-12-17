@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """湛卢直连鉴权：解密本机登录凭据 → DPoP 自签 → refreshToken 换 accessToken。
 
-这是 zhanlu1 直连通道的鉴权核心，对应 HANDOFF.md 的「破解」流程。技术上：
+这是 zhanlu（直连）通道的鉴权核心，最初来自外部交接文档的「破解」流程。技术上：
   - 用 .zhanlu-auth.key 解密 auth_zhanlu.json 里的 sessionId / profile / cloudSession；
   - 用同一把 key 解密 .zhanlu-device.json 得到 ES256(P-256) 设备私钥；
   - 自签 DPoP proof（htm/htu/iat/jti/ath，P1363 裸签名），模拟官方客户端身份；
@@ -56,7 +56,7 @@ class DirectAuthError(Exception):
     """鉴权失败（凭据缺失/解不开/刷新失败）；message 中不含任何敏感值。"""
 
 
-class ZlDirectAuth(object):
+class ZhanluDirectAuth(object):
     """湛卢直连鉴权器。线程安全；access_token 带缓存与自动刷新。"""
 
     def __init__(self, base_dir=None, computer_id=None, cloud_base=None,

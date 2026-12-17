@@ -19,7 +19,7 @@
   切片不再有收益、只徒增 SSE 帧数，故去掉切片、整段一帧；换行规范化
   （硬换行 + 代码块保护）是独立需求，继续保留。
 
-运行：C:/Python314/python.exe tests/test_zhanlu_progress_slice.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_progress_slice.py
 """
 import os
 import sys
@@ -85,10 +85,10 @@ def test_content_channel():
     check("F7 reasoning 通道保留", "yield _progress_frame(text)" in src)
     # 标记与适配器剥离常量一致（防止两端漂移）
     sys.path.insert(0, os.path.join(ROOT, "app", "adapters"))
-    from zhanlu import ZhanluAdapter
+    from zhanlu_kilo import ZhanluKiloAdapter
     check("F7 标记两端一致",
-          routes.PROGRESS_MARK_BEGIN == ZhanluAdapter._PROGRESS_MARK_BEGIN
-          and routes.PROGRESS_MARK_END == ZhanluAdapter._PROGRESS_MARK_END)
+          routes.PROGRESS_MARK_BEGIN == ZhanluKiloAdapter._PROGRESS_MARK_BEGIN
+          and routes.PROGRESS_MARK_END == ZhanluKiloAdapter._PROGRESS_MARK_END)
 
 
 def test_frame_isolation():
@@ -154,14 +154,14 @@ def test_nested_fence():
     check("F10 内外围栏都未被改", out.count(fence) == 2 and "```mermaid" in out, repr(out))
     check("F10 块外说明硬换行", "[完成] bash — 读progress.md\n\n" in out, repr(out))
 
-    # 对应 zhanlu_progress.block() 真的生成自适应围栏
+    # 对应 ZhanluKiloProgress._tool_text() 真的生成自适应围栏
     sys.path.insert(0, os.path.join(ROOT, "app"))
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "_zp", os.path.join(ROOT, "app", "zhanlu_progress.py"))
+        "_zp", os.path.join(ROOT, "app", "zhanlu_kilo_progress.py"))
     zp = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(zp)
-    src = inspect.getsource(zp.ZhanluProgress._tool_text)
+    src = inspect.getsource(zp.ZhanluKiloProgress._tool_text)
     check("F10 block 用自适应围栏", "max(runs) + 1" in src and "findall" in src)
 
 

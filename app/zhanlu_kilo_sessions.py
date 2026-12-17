@@ -49,7 +49,7 @@ import re
 import threading
 import time
 
-log = logging.getLogger("pool.zhanlu.sessions")
+log = logging.getLogger("pool.zhanlu_kilo.sessions")
 
 # 进度标记由中转注入正文，Trae 回传历史时可能带也可能不带；算指纹前剥离，
 # 保证同一条 assistant 消息在两轮请求里文本一致。

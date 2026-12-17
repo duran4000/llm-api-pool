@@ -5,6 +5,7 @@
     "sk-local-pool"
   ],
   "require_key": true,
+  "kind_schema": 2,
   "public_prefixes": [
     "/v1/",
     "/healthz"
@@ -151,7 +152,7 @@
     },
     {
       "id": "zhanlu-kilo",
-      "kind": "zhanlu",
+      "kind": "zhanlu_kilo",
       "name": "Zhanlu Kilo 桥接",
       "priority": 8,
       "zl_path": "X:/opengpt/Zhanlu/resources/app/zhanlu-agent/bin/zl.exe",
@@ -172,7 +173,7 @@
     },
     {
       "id": "zhanlu",
-      "kind": "zhanlu1",
+      "kind": "zhanlu",
       "name": "Zhanlu 直连",
       "priority": 9,
       "gateway": "",

@@ -189,6 +189,41 @@ def test_official():
     check("web 跳过", not r["ok"] and "跳过" in r["detail"], r)
 
 
+class FakeDirect:
+    kind = "zhanlu"
+    cid = "zhanlu"
+
+    def __init__(self, info):
+        self.info = info
+        self.asked = []
+
+    def meta_for(self, model):
+        self.asked.append(model)
+        return self.info
+
+
+def test_zhanlu_direct():
+    print("== Zhanlu 直连 ==")
+    r = cp.measure_context(FakeDirect({"context": 1048576, "output": 65536}), "glm-5.3")
+    check("直连元数据拿到窗口", r["ok"] and r["context"] == 1048576, r)
+    check("直连标 provider-meta", r["method"] == "provider-meta", r)
+    check("detail 写 /gateway/v1/model/info", "/gateway/v1/model/info" in r["detail"], r)
+    r = cp.measure_context(FakeDirect({"context": 262144, "output": 65536}), "qwen3.6-35b-a3b")
+    check("不同模型各取各的窗口", r["ok"] and r["context"] == 262144, r)
+    r = cp.measure_context(FakeDirect(None), "glm-5.3")
+    check("无元数据=未测出", not r["ok"] and r["context"] is None
+          and "元数据" in r["detail"], r)
+    r = cp.measure_context(FakeDirect({"context": 0}), "glm-5.3")
+    check("context=0 不算测出", not r["ok"], r)
+
+    class NoMeta:
+        kind = "zhanlu"
+        cid = "zhanlu"
+
+    r = cp.measure_context(NoMeta(), "glm-5.3")
+    check("无 meta_for 不报错", not r["ok"] and "元数据" in r["detail"], r)
+
+
 def test_config_fields():
     print("== 配置字段 ==")
     raw = {"channels": [{"id": "mw", "kind": "mobilework"}],
@@ -216,6 +251,7 @@ def main():
     test_extract()
     test_mobilework()
     test_official()
+    test_zhanlu_direct()
     test_config_fields()
     print("\nPASS=%d FAIL=%d" % (PASS, FAIL))
     return 1 if FAIL else 0

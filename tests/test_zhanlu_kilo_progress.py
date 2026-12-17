@@ -1,5 +1,5 @@
 """
-ZhanluProgress 实时进度读取回归测试：
+ZhanluKiloProgress 实时进度读取回归测试：
 
   P1 按 session_id 隔离（不串台）
   P2 增量游标：只返回 time_created > 游标的新 part
@@ -13,7 +13,7 @@ ZhanluProgress 实时进度读取回归测试：
   P10 保留原生换行 \n（Trae 思考框可分段展开；元凶是 ANSI/\r，已清除）
 
 用临时 SQLite 库，结构对齐真实 zhanlu.db 的 part 表。
-运行：C:/Python314/python.exe tests/test_zhanlu_progress.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_progress.py
 """
 import json
 import os
@@ -24,7 +24,7 @@ import tempfile
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "app"))
 
-from zhanlu_progress import ZhanluProgress  # noqa: E402
+from zhanlu_kilo_progress import ZhanluKiloProgress  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -61,12 +61,12 @@ def test_isolation_and_reasoning():
         ("ses_B", 1500, 1500, {"type": "reasoning", "text": "乙 session 的思考"}),
     ]
     p = make_db(rows)
-    pa = ZhanluProgress("ses_A", db_path=p)
+    pa = ZhanluKiloProgress("ses_A", db_path=p)
     ea = pa.poll()
     check("P1 按 session 隔离", ea == ["甲 session 的思考"], str(ea))
     check("P3 reasoning 原文", len(ea) == 1 and ea[0] == "甲 session 的思考")
     check("P2 增量：再 poll 无新内容", pa.poll() == [])
-    pb = ZhanluProgress("ses_B", db_path=p)
+    pb = ZhanluKiloProgress("ses_B", db_path=p)
     check("P1 B session 独立读到", pb.poll() == ["乙 session 的思考"])
     pa.close(); pb.close(); os.unlink(p)
 
@@ -84,7 +84,7 @@ def test_tool_status_update():
     # 同一行：time_created=1000(running内容)，随后更新 time_updated=3000(completed内容)
     # 真实库是就地 UPDATE，这里用两行模拟不同游标时刻的快照
     p = make_db([("ses_T", 1000, 1000, running)])
-    pr = ZhanluProgress("ses_T", db_path=p)
+    pr = ZhanluKiloProgress("ses_T", db_path=p)
     first = pr.poll()
     check("P6 running 文本含 command", any("[执行]" in x and "dir C:\\" in x for x in first),
           str(first))
@@ -112,7 +112,7 @@ def test_tool_formats():
     ]
     p = make_db([("ses_F", i * 1000 + 1000, i * 1000 + 1000, t)
                  for i, t in enumerate(tools)])
-    pr = ZhanluProgress("ses_F", db_path=p)
+    pr = ZhanluKiloProgress("ses_F", db_path=p)
     ev = pr.poll()
     check("P6 write 含 filePath", any("[执行] write" in x and "X:/Temp/a.txt" in x for x in ev),
           str(ev))
@@ -133,7 +133,7 @@ def test_ansi_and_newline():
          {"type": "reasoning", "text": "第一行\n第二行\r\n第三行"}),
     ]
     p = make_db(rows)
-    pr = ZhanluProgress("ses_C", db_path=p)
+    pr = ZhanluKiloProgress("ses_C", db_path=p)
     ev = pr.poll()
     check("P9 ANSI 颜色码被清除",
           all("\x1b" not in x and "[32;1m" not in x for x in ev), str(ev))
@@ -157,7 +157,7 @@ def test_mojibake_and_codeblock():
                               "#< CLIXML\r\n<Objs Version=\"1.1\"><Obj S=\"progress\"/></Objs>"}}),
     ]
     p = make_db(rows)
-    pr = ZhanluProgress("ses_M", db_path=p)
+    pr = ZhanluKiloProgress("ses_M", db_path=p)
     ev = pr.poll()
     text = ev[0] if ev else ""
     check("P11 GBK 乱码还原", "不是内部或外部命令" in text, repr(text))
@@ -169,13 +169,13 @@ def test_mojibake_and_codeblock():
 
 
 def test_degrade_and_readonly():
-    pr = ZhanluProgress("ses_X", db_path="/nonexistent/path/zhanlu.db")
+    pr = ZhanluKiloProgress("ses_X", db_path="/nonexistent/path/zhanlu.db")
     check("P7 库不存在降级空", pr.poll() == [])
     pr.close()
 
     rows = [("ses_R", 1000, 1000, {"type": "reasoning", "text": "x"})]
     p = make_db(rows)
-    pr = ZhanluProgress("ses_R", db_path=p)
+    pr = ZhanluKiloProgress("ses_R", db_path=p)
     pr.poll()
     # 用另一连接只读打开确认库未被写坏
     ok = True

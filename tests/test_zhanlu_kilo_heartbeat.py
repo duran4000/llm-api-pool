@@ -13,14 +13,14 @@ SSE 注释 `: ping\\n\\n`（不进正文/历史/token 统计），socket 有字�
 覆盖：
   S1 心跳帧是 SSE 注释（以 ':' 开头，非 data:、无正文、无 [DONE]）
   S2 间隔常量 15s（远小于 90s 读超时）
-  S3 helper 存在且只由 kind=="zhanlu" + stream 分支调用
+  S3 helper 存在且只由 kind=="zhanlu_kilo" + stream 分支调用
   S4 其他通道原路径仍在（run_in_threadpool(adapter.chat...) 保留）
   I1 真实异步：chat 慢 2s 时等待期发出心跳帧
   I2 心跳帧不含任何正文/usage/[DONE]
   I3 chat 完成后真实 SSE chunk 与 usage 被正确转发、账本记录 ok
   I4 chat 抛 UpstreamError 时流内发 error+[DONE]，记录失败
 
-运行：C:/Python314/python.exe tests/test_zhanlu_heartbeat.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_heartbeat.py
 """
 import asyncio
 import json
@@ -50,9 +50,9 @@ def _static():
     check("S1 心跳帧为 SSE 注释非 data",
           'ZHANLU_HEARTBEAT_FRAME = b": ping\\n\\n"' in src)
     check("S2 心跳间隔 15s", "ZHANLU_HEARTBEAT_INTERVAL = 15" in src)
-    gate = ('if stream and getattr(adapter, "kind", "") == "zhanlu":' in src
+    gate = ('if stream and getattr(adapter, "kind", "") == "zhanlu_kilo":' in src
             and "_zhanlu_stream_with_heartbeat(" in src)
-    check("S3 仅 zhanlu+stream 走心跳 helper", gate)
+    check("S3 仅 zhanlu_kilo+stream 走心跳 helper", gate)
     check("S4 其他通道原 chat 调用保留",
           "result, out_model, usage = await run_in_threadpool(" in src)
     # 心跳 helper 里失败走流内 error 帧，不改 HTTP 状态
@@ -85,10 +85,10 @@ class _FakePool:
 
 
 class _FakeAdapter:
-    kind = "zhanlu"
+    kind = "zhanlu_kilo"
 
     def __init__(self, delay=2.0, chunks=None, fail=None):
-        self.cid = "zhanlu"
+        self.cid = "zhanlu-kilo"
         self.delay = delay
         self.chunks = chunks or []
         self.fail = fail
@@ -225,12 +225,12 @@ def _keepalive_tests():
         check("K4 : ping 注释帧仍在", any(f == b": ping\n\n" for _, f in frames))
         # 防污染：回传 Kilo 时被剥离、对话指纹被剥离
         sys.path.insert(0, os.path.join(ROOT, "app", "adapters"))
-        import zhanlu
-        import zhanlu_sessions as zs
+        import zhanlu_kilo
+        import zhanlu_kilo_sessions as zs
         joined = "".join(texts)
         check("K5 标记被 _strip_progress 剥离",
-              "<!--zl-progress-->" not in zhanlu.ZhanluAdapter._strip_progress(joined)
-              and "静默保活" not in zhanlu.ZhanluAdapter._strip_progress(joined))
+              "<!--zl-progress-->" not in zhanlu_kilo.ZhanluKiloAdapter._strip_progress(joined)
+              and "静默保活" not in zhanlu_kilo.ZhanluKiloAdapter._strip_progress(joined))
         check("K6 标记不进对话指纹",
               "<!--zl-progress-->" not in zs.fingerprint(
                   [{"role": "user", "content": "hi"},
@@ -271,7 +271,7 @@ def _dual_channel_tests():
     print("\n=== progress_as_content 开关 ===")
     helper = R._zhanlu_stream_with_heartbeat
     old_interval = R.ZHANLU_HEARTBEAT_INTERVAL
-    old_progress_cls = R.ZhanluProgress
+    old_progress_cls = R.ZhanluKiloProgress
     R.ZHANLU_HEARTBEAT_INTERVAL = 0.2
 
     class _FakeProgress:
@@ -306,7 +306,7 @@ def _dual_channel_tests():
         return joined
 
     try:
-        R.ZhanluProgress = _FakeProgress
+        R.ZhanluKiloProgress = _FakeProgress
         off = _run(False)
         check("P1 关闭时 reasoning 进度仍在", "第一步思考内容" in off)
         check("P2 关闭时正文不再重复进度",
@@ -322,7 +322,7 @@ def _dual_channel_tests():
               "<!--zl-progress-->" not in fallback and "第一步思考内容" in fallback)
     finally:
         R.ZHANLU_HEARTBEAT_INTERVAL = old_interval
-        R.ZhanluProgress = old_progress_cls
+        R.ZhanluKiloProgress = old_progress_cls
 
 
 def main():

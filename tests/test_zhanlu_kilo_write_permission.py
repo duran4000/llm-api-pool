@@ -34,7 +34,7 @@ def check(name, cond):
 
 
 def test_source():
-    zl = (ROOT / "app" / "adapters" / "zhanlu.py").read_text(encoding="utf-8")
+    zl = (ROOT / "app" / "adapters" / "zhanlu_kilo.py").read_text(encoding="utf-8")
     # 必须用 ZL_PERMISSION 覆盖层，且包含 edit（放行 write/edit/patch）
     check("定义 AUTO_APPROVE_PERMISSION", "AUTO_APPROVE_PERMISSION" in zl)
     check("权限值放行 edit", '"edit":"allow"' in zl)

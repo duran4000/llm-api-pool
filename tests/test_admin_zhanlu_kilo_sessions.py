@@ -1,6 +1,6 @@
 """管理页「后台任务」显示与结束接口回归测试（纯内存，不碰真实 zl serve）。
 
-运行：C:/Python314/python.exe tests/test_admin_zhanlu_sessions.py
+运行：C:/Python314/python.exe tests/test_admin_zhanlu_kilo_sessions.py
 """
 import os
 import sys
@@ -20,7 +20,7 @@ from admin_routes import router as admin_router  # noqa: E402
 from base import Adapter  # noqa: E402
 from common import RecentBuffer  # noqa: E402
 from pool import ChannelPool  # noqa: E402
-from zhanlu_sessions import (ACTIVE_SESSIONS, SessionRegistry,  # noqa: E402
+from zhanlu_kilo_sessions import (ACTIVE_SESSIONS, SessionRegistry,  # noqa: E402
                             describe_request, fingerprint, META_FIELDS,
                             TITLE_MAX)
 

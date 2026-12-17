@@ -4,7 +4,7 @@ zl.exe 进程回收回归测试：服务被强杀时不能留下孤儿 zl.exe。
   - 托盘兜底：stop() 里先按父 PID 回收 zl.exe 再 terminate 服务
   - _child_pids 快照函数实际可枚举直接子进程
 
-运行：C:/Python314/python.exe tests/test_zl_reap.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_reap.py
 """
 import sys
 from pathlib import Path
@@ -28,7 +28,7 @@ def check(name, cond, detail=""):
 
 
 def test_static():
-    zl = (ROOT / "app" / "adapters" / "zhanlu.py").read_text(encoding="utf-8")
+    zl = (ROOT / "app" / "adapters" / "zhanlu_kilo.py").read_text(encoding="utf-8")
     tray = (ROOT / "tray.py").read_text(encoding="utf-8")
     entry = (ROOT / "app" / "app.py").read_text(encoding="utf-8")
     check("Job Object 标志为 KILL_ON_JOB_CLOSE", "_JOB_KILL_ON_CLOSE = 0x2000" in zl)
@@ -59,8 +59,8 @@ def test_static():
 
 def test_discard():
     """运行中丢弃 zl.exe 必须真终止，不能只清引用。"""
-    from zhanlu import ZhanluAdapter
-    a = ZhanluAdapter("zl", "test", 1, zl_path="nonexistent")
+    from zhanlu_kilo import ZhanluKiloAdapter
+    a = ZhanluKiloAdapter("zl", "test", 1, zl_path="nonexistent")
 
     class FakeProc:
         terminated = 0
@@ -90,7 +90,7 @@ def test_close():
     import atexit
     import gc
     import weakref
-    from zhanlu import ZhanluAdapter
+    from zhanlu_kilo import ZhanluKiloAdapter
 
     class LiveProc:
         terminated = 0
@@ -107,7 +107,7 @@ def test_close():
         def kill(self):
             pass
 
-    a = ZhanluAdapter("zl-close", "test", 1, zl_path="nonexistent")
+    a = ZhanluKiloAdapter("zl-close", "test", 1, zl_path="nonexistent")
     before = atexit._ncallbacks()
     proc = LiveProc()
     a._proc, a._port, a._password, a._auth = proc, 12345, "pw", "Basic x"
@@ -127,11 +127,11 @@ def test_close():
 
 def test_runtime():
     import ctypes
-    from zhanlu import ZhanluAdapter, _JOB_EXT_LIMIT, _JOB_KILL_ON_CLOSE, _JOB_EXT_LIMIT_INFO
+    from zhanlu_kilo import ZhanluKiloAdapter, _JOB_EXT_LIMIT, _JOB_KILL_ON_CLOSE, _JOB_EXT_LIMIT_INFO
     if sys.platform != "win32":
         check("Windows 特有测试跳过", True)
         return
-    a = ZhanluAdapter("zl", "test", 1, zl_path="nonexistent")
+    a = ZhanluKiloAdapter("zl", "test", 1, zl_path="nonexistent")
     job = a._ensure_job()
     check("创建 Job Object 成功", bool(job))
     if not job:

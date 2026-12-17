@@ -197,6 +197,61 @@ def main():
     check("明确拒绝仍是 ok:True", r12["ok"] is True, r12)
     check("明确拒绝只标 text", r12["capabilities"] == ["text"], r12)
 
+    print("== C13 zhanlu 直连采信官方 modalities.input（不发极小请求）==")
+
+    class FakeMetaAdapter:
+        def __init__(self, kind, info, fail=None):
+            self.kind = kind
+            self.cid = "zhanlu"
+            self.info = info
+            self.fail = fail
+            self.chat_calls = 0
+            self.meta_asked = []
+
+        def meta_for(self, model):
+            self.meta_asked.append(model)
+            if self.fail:
+                raise self.fail
+            return self.info
+
+        def chat(self, body, stream):
+            self.chat_calls += 1
+            raise AssertionError("不应发极小请求")
+
+    info_full = {"input": {"text": True, "image": True,
+                            "audio": False, "video": False, "pdf": False}}
+    p13 = CapabilityProbe()
+    direct = FakeMetaAdapter("zhanlu", info_full)
+    r13 = p13.detect(direct, "deepseek-v4.1-flash", "zhanlu")
+    check("直连能力 ok:True", r13["ok"] is True, r13)
+    check("直连能力=文本+图形", r13["capabilities"] == ["text", "image"], r13)
+    check("直连未发极小请求", direct.chat_calls == 0, direct.chat_calls)
+    check("直连查了 meta_for", direct.meta_asked == ["deepseek-v4.1-flash"], direct.meta_asked)
+    check("直连注明官方元数据", "官方元数据" in r13["detail"], r13["detail"])
+    check("直连 image_data_uri 标 True", r13.get("image_data_uri") is True, r13)
+    check("直连 detail 来源为直连", "直连" in r13["detail"], r13["detail"])
+
+    p14 = CapabilityProbe()
+    direct_text = FakeMetaAdapter("zhanlu", {"input": {"text": True}})
+    r14 = p14.detect(direct_text, "glm-5.3", "zhanlu")
+    check("纯文本模型只标 text", r14["capabilities"] == ["text"], r14)
+    check("image_data_uri None", r14.get("image_data_uri") is None, r14)
+
+    p15 = CapabilityProbe()
+    direct_none = FakeMetaAdapter("zhanlu", None)
+    r15 = p15.detect(direct_none, "no-such", "zhanlu")
+    check("元数据缺失时 ok:False", r15["ok"] is False, r15)
+    check("元数据缺失不缓存", p15.get("no-such", "zhanlu") is None, r15)
+    check("元数据缺失按基线失败处理", "基线请求失败" in r15["detail"], r15.get("detail"))
+
+    p16 = CapabilityProbe()
+    direct_kilo = FakeMetaAdapter("zhanlu_kilo", info_full)
+    r16 = p16.detect(direct_kilo, "m1", "zhanlu-kilo")
+    check("zhanlu_kilo 仍走官方元数据", r16["ok"] is True
+          and r16["capabilities"] == ["text", "image"], r16)
+    check("zhanlu_kilo 文案仍为 zl /provider", "zl /provider" in r16["detail"],
+          r16["detail"])
+
     print("\n=== %d passed, %d failed ===" % (PASS, FAIL))
     return 1 if FAIL else 0
 

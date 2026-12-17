@@ -279,7 +279,7 @@
     </div>
     <div class="card" style="padding:0;overflow:hidden">
       <table>
-        <thead><tr><th>时间</th><th>来源程序</th><th>供应商</th><th>状态</th><th>模型</th><th>请求ID</th><th>模态</th><th>跳过原因</th><th>Prompt</th><th>完成</th><th>耗时</th><th>错误</th></tr></thead>
+        <thead><tr><th>时间</th><th>来源程序</th><th>供应商</th><th>状态</th><th>模型</th><th>请求ID</th><th>模态</th><th>跳过原因</th><th>Prompt</th><th>完成</th><th>耗时</th><th>输出速度</th><th>错误</th></tr></thead>
         <tbody id="recent-body"></tbody>
       </table>
       <div id="recent-pager" style="display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;padding:10px;border-top:1px solid var(--border)"></div>
@@ -670,8 +670,8 @@
             <option value="web">web（DeepSeek 网页桥接）</option>
             <option value="official">official（官方 API）</option>
             <option value="mobilework">mobilework（本地代理）</option>
-            <option value="zhanlu">zhanlu（Zhanlu 本地 CLI）</option>
-            <option value="zhanlu1">zhanlu1（Zhanlu 直连 · 实验）</option>
+            <option value="zhanlu_kilo">zhanlu_kilo（本地 Kilo CLI 桥接）</option>
+            <option value="zhanlu">zhanlu（上游标准 API 直连）</option>
           </select>
         </div>
         <div class="field">
@@ -775,9 +775,9 @@
         <div class="hint">模型表沿用已保存配置；若为新供应商将使用默认模型（auto / coding / dsv4.1-flash）。</div>
       </div>
 
-      <!-- zhanlu 专属 -->
-      <div id="kind-zhanlu" style="display:none">
-        <div class="section-title">Zhanlu 本地 CLI</div>
+      <!-- zhanlu_kilo 专属（本地 Kilo CLI 桥接） -->
+      <div id="kind-zhanlu_kilo" style="display:none">
+        <div class="section-title">Zhanlu 本地 Kilo CLI 桥接</div>
         <div class="fields-2">
           <div class="field">
             <label>zl.exe 路径</label>
@@ -825,9 +825,9 @@
         <div class="hint">通过 zl serve 转发，复用已登录态。默认 5 个模型（deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 / glm-5.3-flash / qwen3.6-35b-a3b），由资源池以 模型名@zhanlu-kilo 暴露；模型表沿用已保存配置。</div>
       </div>
 
-      <!-- zhanlu1 专属（直连实验通道） -->
-      <div id="kind-zhanlu1" style="display:none">
-        <div class="section-title">Zhanlu 直连（实验）</div>
+      <!-- zhanlu 专属（上游标准 API 直连通道） -->
+      <div id="kind-zhanlu" style="display:none">
+        <div class="section-title">Zhanlu 上游直连</div>
         <div class="fields-2">
           <div class="field">
             <label>模型网关地址</label>
@@ -835,7 +835,7 @@
             <div class="hint">留空用默认网关。实际地址以本机登录凭据解出的 gateways 为准。</div>
           </div>
         </div>
-        <div class="hint" style="color:#b91c1c">实验通道：用本机登录态自签 DPoP 直连上游，绕过官方 agent 中间层，响应是标准 OpenAI 流（不再有后台任务/进度/保活那一套）。风险：① 可能违反服务条款、有封号风险；② refreshToken 会轮换，必须只启用本通道、停用 zhanlu-kilo 与官方客户端作冷备份，勿并发。刷新后的 token 只存本地 .direct-token.json，不改写官方凭据文件。凭证只在内存使用，不进日志。</div>
+        <div class="hint" style="color:#b91c1c">直连通道：用本机登录态自签 DPoP 直连上游，绕过官方 agent 中间层，响应是标准 OpenAI 流（不再有后台任务/进度/保活那一套）。风险：① 可能违反服务条款、有封号风险；② refreshToken 会轮换，必须只启用本通道、停用 zhanlu-kilo 与官方客户端作冷备份，勿并发。刷新后的 token 只存本地 .direct-token.json，不改写官方凭据文件。凭证只在内存使用，不进日志。</div>
       </div>
 
       <div class="btn-row">
@@ -853,8 +853,8 @@
       <p class="hint" style="margin-bottom:12px">
         池内模型从上到下即对外展示顺序；模型身份 = 模型名 + 供应商，同一模型名由不同供应商提供时视为各自独立的模型（ID 形如 模型名@供应商）。
         池内模型才对外提供服务；未在池中登记的模型不可用。
-        供应商右侧的「文本 / 图形 / 音频 / 视频」小标签是实测能力：首次加入资源池时探测一次，「重测能力」才重发；探测后立即写入配置，刷新不丢。zhanlu 直接采信 zl /provider 官方输入模态，不发极小请求。「立即检测模型」不会发能力请求。
-        「测上下文」给上游发一个极小请求 + 超大 max_tokens，用上游 preflight 报错里的真实窗口值实测（MobileWork 已验证）；zhanlu 改读 zl /provider 的官方 limit.context，标「官方 N」。清单预填值标「清单值 · 未实测」，读不到标「未测出」，不拿手写值冒充实测。结果写回配置，并优先用于 /v1/models 对外上报。
+        供应商右侧的「文本 / 图形 / 音频 / 视频」小标签是实测能力：首次加入资源池时探测一次，「重测能力」才重发；探测后立即写入配置，刷新不丢。zhanlu_kilo 直接采信 zl /provider 官方输入模态，zhanlu 直连采信 /gateway/v1/model/info 的 modalities.input，都不发极小请求。「立即检测模型」不会发能力请求。
+        「测上下文」给上游发一个极小请求 + 超大 max_tokens，用上游 preflight 报错里的真实窗口值实测（MobileWork 已验证）；zhanlu_kilo 改读 zl /provider 的官方 limit.context，zhanlu 直连改读 /gateway/v1/model/info 的官方 limit.context，都标「官方 N」。清单预填值标「清单值 · 未实测」，读不到标「未测出」，不拿手写值冒充实测。结果写回配置，并优先用于 /v1/models 对外上报。
         auto-router 收到带图、音、视频的请求时会跳过缺少该能力的模型。web 通道有风控，只标文本。
         排序只改列表顺序，点「保存全部配置」后才生效；手动拖动 / ▲▼ 会切回手动顺序。
         「动态调整（运行时）」不改配置：顺序由最近 30 分钟健康度 / 耗时算出，同时用于真实选路；须在基础设置里开启动态排序。
@@ -934,7 +934,7 @@ let modelPoolDraft = null;   // 资源池草稿：[{id, providers:[cid], enabled
 let providerRuntime = {};    // 供应商实时状态：{cid: {state, detail, enabled, reachable}}
 let autoRouterDraft = null;  // 虚拟 auto 模型草稿
 let probeResults = [];       // 最近一次模型检测结果
-const PROTECTED_KINDS = ["web", "mobilework", "zhanlu", "zhanlu1"];  // 可改名，不可删除/改类型
+const PROTECTED_KINDS = ["web", "mobilework", "zhanlu_kilo", "zhanlu"];  // 可改名，不可删除/改类型
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g,
@@ -1220,9 +1220,10 @@ function renderRecent(recent) {
       <td class="mono" title="${r.tokens_estimated ? '上游未提供 usage，本地估算' : '上游实测'}">${r.tokens_estimated ? '≈' : ''}${r.prompt_tokens || 0}</td>
       <td class="mono" title="${r.tokens_estimated ? '上游未提供 usage，本地估算' : '上游实测'}">${r.tokens_estimated ? '≈' : ''}${r.completion_tokens || 0}</td>
       <td class="mono">${r.latency == null ? "-" : r.latency + "s"}</td>
+      <td class="mono" title="流式：首个输出增量到末个输出增量；非流式：整次请求耗时">${r.output_tps > 0 ? Number(r.output_tps).toFixed(1) + " token/s" : '-'}</td>
       <td style="max-width:240px;word-break:break-all">${esc(r.error || "") || '<span style="color:var(--muted)">-</span>'}</td>
     </tr>`;
-  }).join("") : '<tr><td colspan="12" class="empty">暂无请求记录</td></tr>';
+  }).join("") : '<tr><td colspan="13" class="empty">暂无请求记录</td></tr>';
 }
 
 async function loadRecent() {
@@ -1261,7 +1262,7 @@ function fmtDuration(sec) {
   return Math.floor(sec/86400) + " 天 " + Math.floor((sec%86400)/3600) + " 小时";
 }
 
-const KIND_LABEL = {web:"web 网页桥接", official:"official 官方", mobilework:"mobilework 本地", zhanlu:"zhanlu 本地 CLI", zhanlu1:"zhanlu1 直连"};
+const KIND_LABEL = {web:"web 网页桥接", official:"official 官方", mobilework:"mobilework 本地", zhanlu_kilo:"zhanlu_kilo 本地 Kilo CLI 桥接", zhanlu:"zhanlu 上游直连"};
 
 // ==================== 模型级可用性 ====================
 
@@ -1969,7 +1970,7 @@ function editChannel(cid) {
   } else if (c.kind === "mobilework") {
     $("in-port-file").value = c.port_file || "~/.mobilework/model-proxy-port";
     $("in-upstream-key").value = c.upstream_api_key || "proxy";
-  } else if (c.kind === "zhanlu") {
+  } else if (c.kind === "zhanlu_kilo") {
     $("in-zl-path").value = c.zl_path || "";
     $("in-zl-agent").value = c.agent || "build";
     $("in-zl-variant").value = c.variant || "none";
@@ -1979,7 +1980,7 @@ function editChannel(cid) {
     $("in-zl-progress-as-content").checked = c.progress_as_content === true;
     $("in-zl-silent-keepalive").value = c.silent_keepalive_sec ?? 60;
     $("in-zl-typewriter-cps").value = c.typewriter_cps ?? 45;
-  } else if (c.kind === "zhanlu1") {
+  } else if (c.kind === "zhanlu") {
     $("in-z1-gateway").value = c.gateway || "";
   }
   $("ch-edit-msg").textContent = "";
@@ -2015,18 +2016,18 @@ function cancelEdit() {
 
 function kindChanged() {
   const k = $("in-kind").value;
-  ["web", "official", "mobilework", "zhanlu", "zhanlu1"].forEach(t => {
+  ["web", "official", "mobilework", "zhanlu_kilo", "zhanlu"].forEach(t => {
     const el = $("kind-" + t);
     if (el) el.style.display = (t === k) ? "" : "none";
   });
   if (k === "web" && $("in-timeout").value === "") $("in-timeout").value = 180;
   if (k === "official" && $("in-timeout").value === "") $("in-timeout").value = 120;
   if (k === "mobilework" && $("in-timeout").value === "") $("in-timeout").value = 600;
-  if (k === "zhanlu" && $("in-timeout").value === "") $("in-timeout").value = 600;
-  if (k === "zhanlu1" && $("in-timeout").value === "") $("in-timeout").value = 120;
+  if (k === "zhanlu_kilo" && $("in-timeout").value === "") $("in-timeout").value = 600;
+  if (k === "zhanlu" && $("in-timeout").value === "") $("in-timeout").value = 120;
   if (k === "official" && $("in-base-url").value === "") $("in-base-url").value = "https://api.deepseek.com/v1";
   if (k === "mobilework" && $("in-port-file").value === "") $("in-port-file").value = "~/.mobilework/model-proxy-port";
-  if (k === "zhanlu") {
+  if (k === "zhanlu_kilo") {
     if ($("in-zl-agent").value === "") $("in-zl-agent").value = "build";
     if ($("in-zl-variant").value === "") $("in-zl-variant").value = "none";
     if ($("in-zl-long-timeout").value === "") $("in-zl-long-timeout").value = 86400;
@@ -2073,7 +2074,7 @@ function collectChannel() {
   } else if (kind === "mobilework") {
     ch.port_file = $("in-port-file").value.trim() || "~/.mobilework/model-proxy-port";
     ch.upstream_api_key = $("in-upstream-key").value.trim() || "proxy";
-  } else if (kind === "zhanlu") {
+  } else if (kind === "zhanlu_kilo") {
     ch.zl_path = $("in-zl-path").value.trim();
     ch.agent = $("in-zl-agent").value.trim() || "build";
     ch.variant = $("in-zl-variant").value.trim() || "none";
@@ -2087,7 +2088,7 @@ function collectChannel() {
     if (!isFinite(ch.typewriter_cps) || ch.typewriter_cps < 0) ch.typewriter_cps = 45;
     // 模型表沿用已保存值；新通道使用默认 5 模型
     if (old && old.models) ch.models = old.models;
-  } else if (kind === "zhanlu1") {
+  } else if (kind === "zhanlu") {
     ch.gateway = $("in-z1-gateway").value.trim();
     if (old && old.models) ch.models = old.models;
   }
@@ -2168,6 +2169,19 @@ function latencyTag(m) {
   const src = rows.find(r => r && r.latency != null && Number(r.latency) === v);
   const label = src && src.latency_source === "probe" ? "极小探测" : "真实调用";
   return `<span class="latency-tag" title="${esc(label)}平均响应 ${v}s；「响应快优先」按此排序">${v.toFixed(2)}s</span>`;
+}
+
+// 当前模型的输出速度：取最近请求里该模型最后一次成功调用的 token/s。
+// 与耗时分开显示：耗时含排队/首 token，输出速度只看上游吐 token 的节奏。
+function tpsTag(m) {
+  const rows = (_recentData || []).filter(r => {
+    if (!r || !r.ok || !(Number(r.output_tps) > 0)) return false;
+    const base = String(r.resolved || r.model || "").split("@")[0];
+    return base === m.id || r.model === m.id;
+  });
+  if (!rows.length) return "";
+  const v = Number(rows[rows.length - 1].output_tps);
+  return `<span class="latency-tag" title="最近一次输出速度（${esc(rows[rows.length - 1].source || '-')}）">${v.toFixed(1)} token/s</span>`;
 }
 
 // 排序改的是草稿顺序（即真实池顺序），保存全部配置后生效。
@@ -2273,6 +2287,7 @@ function renderResourcePool() {
       ${modelHealthBadge(m.id)}
       ${modelHealthRate(m)}
       ${latencyTag(m)}
+      ${tpsTag(m)}
       ${dynamicTierTag(m)}
       <span class="row-label">供应商：</span>
       <span class="row-providers">${chips || '<span style="color:var(--muted);font-size:12px">未指定供应商</span>'}</span>

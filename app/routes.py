@@ -25,14 +25,14 @@ from config_paths import logs_dir
 from model_health import is_quota_exhausted
 import rc_trace
 import chain_fail_trace
-from zhanlu_progress import ZhanluProgress
+from zhanlu_kilo_progress import ZhanluKiloProgress
 
 router = APIRouter()
 log = logging.getLogger("pool.routes")
 
-# zhanlu(Kilo) 长任务 SSE 保活：Kilo 的 message 端点一次性返回完整 JSON，agent
+# zhanlu_kilo 长任务 SSE 保活：Kilo 的 message 端点一次性返回完整 JSON，agent
 # 执行数分钟期间链路上一个字节都没有，Trae 客户端读超时约 90s 会先断开（4028）。
-# 只对 zhanlu + stream=True 启用：task 未完成时定时发 SSE 注释帧（非 data:、非正文，
+# 只对 zhanlu_kilo + stream=True 启用：task 未完成时定时发 SSE 注释帧（非 data:、非正文，
 # 不会污染对话历史与 token 统计），socket 有字节即可重置客户端读超时。
 ZHANLU_HEARTBEAT_INTERVAL = 15          # 秒；15s 一帧，远小于 90s 读超时
 ZHANLU_HEARTBEAT_FRAME = b": ping\n\n"  # SSE 注释帧，OpenAI 客户端忽略但不计时超时
@@ -41,7 +41,7 @@ ZHANLU_HEARTBEAT_FRAME = b": ping\n\n"  # SSE 注释帧，OpenAI 客户端忽略
 # 有效 SSE 事件的 round 有 ~300s 看门狗，到点会原样重放整条请求（两次重放分别
 # 在首个有效帧后 300.7s / 301.2s），于是新旧后台任务并行。: ping 是注释帧，
 # 只重置 socket 读超时，不被当成有效事件。静默超过该秒数后补一帧带进度标记的
-# 有效 data: 帧，持续重置看门狗；默认值与 ZhanluAdapter.DEFAULT_SILENT_KEEPALIVE_SEC
+# 有效 data: 帧，持续重置看门狗；默认值与 ZhanluKiloAdapter.DEFAULT_SILENT_KEEPALIVE_SEC
 # 一致，可用通道配置 silent_keepalive_sec 覆盖（0 关闭）。
 ZHANLU_SILENT_KEEPALIVE_DEFAULT = 60.0
 
@@ -49,6 +49,22 @@ LLM_POOL_CHUNK_ID = "chatcmpl-"  # 统一前缀（实际 id 由各通道/网关�
 REASONING_DIAG_PATH = logs_dir() / "reasoning_diag.jsonl"
 RC_TRACE_PATH = rc_trace.RC_TRACE_PATH
 CHAIN_FAIL_PATH = chain_fail_trace.CHAIN_FAIL_PATH
+
+
+def _output_tps(completion_tokens, seconds):
+    """输出 token/s：流式用首个输出增量到末个输出增量的耗时，非流式用整次请求。
+
+    太短的窗口（<0.05s）不算速度，避免首块即结束的极小请求冲出天文数字。
+    token 口径沿用 usage 的 completion_tokens；没有 usage 时用本地估算值。
+    """
+    try:
+        tokens = max(0, int(completion_tokens or 0))
+        sec = float(seconds or 0.0)
+        if tokens <= 0 or sec < 0.01:
+            return 0.0
+        return round(tokens / sec, 1)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _diag_reasoning_content(body, error, resolved=""):
@@ -234,7 +250,7 @@ def _format_progress(text):
     import re as _re
     s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     # 代码块整体保护：块内原样，块外单换行 → Markdown 硬换行。
-    # 围栏长度自适应且成对匹配：zhanlu_progress.block() 会用比内容更长的围栏
+    # 围栏长度自适应且成对匹配：ZhanluKiloProgress._tool_text() 的内嵌 block() 会用比内容更长的围栏
     # （应对输出里自带的 ```mermaid 等嵌套块）。行首开围栏 (^`{3,}) 捕获长度，
     # 行首闭围栏 ^\2 用反向引用匹配同长度，避免内层短围栏把块提前闭合、
     # 也避免把 reasoning 里行间的反引号误判成围栏。
@@ -320,7 +336,7 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
         session_id[0] = sid
         log.info("zhanlu stream session: stream_id=%s sid=%s", stream_id, sid)
         try:
-            progress[0] = ZhanluProgress(sid)
+            progress[0] = ZhanluKiloProgress(sid)
         except Exception:  # noqa: BLE001
             progress[0] = None
 
@@ -381,6 +397,9 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
         reasoning_parts = []
         recorded = [False]
         usage = {}
+        # 输出速度窗口：只认最终结果的正文帧，进度/心跳/保活帧不计入。
+        t_first_out = [None]
+        t_last_out = [None]
         pushed_reasoning = [False]  # 实时进度是否已推过 reasoning（用于结果去重）
         # 静默保活间隔：0 关闭（只发 : ping）；adapter 未带该属性时用默认值。
         keepalive_sec = float(getattr(
@@ -471,6 +490,11 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
                     display_model=_zhanlu_display_model(attempt_model),
                     stream_id=stream_id):
                 yield out_chunk
+                if _is_zhanlu_text_frame(out_chunk):
+                    now_out = time.time()
+                    if t_first_out[0] is None:
+                        t_first_out[0] = now_out
+                    t_last_out[0] = now_out
                 if tw_cps > 0 and _is_zhanlu_text_frame(out_chunk):
                     await asyncio.sleep(tw_gap)
         finally:
@@ -522,15 +546,22 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
                         estimated = True
                     except Exception:
                         pass
-                adapter.record(True, latency=time.time() - t0,
+                if t_first_out[0] is not None and t_last_out[0] is not None:
+                    # Kilo 的最终帧可能一次给全；给一个 50ms 地板避免除零。
+                    gen_sec = max(0.05, t_last_out[0] - t_first_out[0])
+                else:
+                    gen_sec = max(0.0, time.time() - t0)
+                output_tps = _output_tps(usage_seen["completion_tokens"], gen_sec)
+                adapter.record(True, latency=gen_sec,
                                prompt_tokens=usage_seen["prompt_tokens"],
                                completion_tokens=usage_seen["completion_tokens"])
                 log_recent(cid, True,
                            prompt=usage_seen["prompt_tokens"],
                            completion=usage_seen["completion_tokens"],
-                           latency=time.time() - t0, resolved=resolved,
+                           latency=gen_sec, resolved=resolved,
                            estimated=estimated,
-                           msg_id=usage.get("_msg_id") or "")
+                           msg_id=usage.get("_msg_id") or "",
+                           output_tps=output_tps)
                 try:
                     rc_trace.record(RC_TRACE_PATH, {
                         "phase": "out", "ts": time.time(),
@@ -891,8 +922,14 @@ async def chat_completions(request: Request):
     routing = chain_decision.get("routing") if is_virtual else None
 
     def _log_recent(source, ok, error="", prompt=0, completion=0, latency=0.0,
-                    resolved="", estimated=False, msg_id=""):
+                    resolved="", estimated=False, msg_id="", output_tps=0.0):
         extra = {}
+        if ok:
+            try:
+                if float(output_tps or 0) > 0:
+                    extra["output_tps"] = round(float(output_tps), 1)
+            except (TypeError, ValueError):
+                pass
         # MobileWork 的官方轮次ID：管理页与官方平台「消耗明细」按它一一对账。
         if msg_id:
             extra["msg_id"] = msg_id
@@ -998,7 +1035,7 @@ async def chat_completions(request: Request):
         # zhanlu(Kilo) 长任务保活：只此通道 + 流式请求启用。Kilo 一次性返回完整
         # JSON，agent 执行期间链路静默会让 Trae 约 90s 读超时先断开（4028）。
         # 心跳帧为 SSE 注释，不污染正文/token 统计；其他通道完全走下面的原路径。
-        if stream and getattr(adapter, "kind", "") == "zhanlu":
+        if stream and getattr(adapter, "kind", "") == "zhanlu_kilo":
             return await _zhanlu_stream_with_heartbeat(
                 adapter, attempt_body, attempt_model, cid, resolved,
                 virtual_headers, body, t0, pool, key, is_virtual, _log_recent,
@@ -1007,7 +1044,7 @@ async def chat_completions(request: Request):
             # 适配器全是同步 requests 调用：放进线程池，避免多个 agent 并发时
             # 阻塞事件循环（否则 /admin、/healthz 会被一个慢上游卡住）。
             chat_kwargs = {"stream": stream}
-            if getattr(adapter, "kind", "") == "zhanlu":
+            if getattr(adapter, "kind", "") == "zhanlu_kilo":
                 chat_kwargs["origin"] = origin
             result, out_model, usage = await run_in_threadpool(
                 adapter.chat, attempt_body, **chat_kwargs)
@@ -1026,6 +1063,9 @@ async def chat_completions(request: Request):
                 }
                 completion_parts = []
                 reasoning_parts = []  # 时序诊断：累计流里的 reasoning_content 增量
+                # 输出速度窗口：首个有效输出增量 → 末个有效输出增量。
+                t_first_out = [None]
+                t_last_out = [None]
                 buf = b""
 
                 def relay(recorded=[False]):
@@ -1053,14 +1093,23 @@ async def chat_completions(request: Request):
                                 if u.get("completion_tokens") is not None:
                                     usage_seen["completion_tokens"] = u["completion_tokens"]
                                 # 没有 usage 帧时用于本地估算，不影响转发内容
+                                has_delta = False
                                 for choice in obj.get("choices") or []:
                                     delta = choice.get("delta") or {}
                                     if delta.get("content"):
                                         completion_parts.append(delta["content"])
+                                        has_delta = True
                                     # 只累计文本型 rc 增量；content 片段用于指纹配对。
                                     # 不记正文到磁盘，仅内存累计后算 hash。
                                     if isinstance(delta.get("reasoning_content"), str):
+                                        if delta["reasoning_content"]:
+                                            has_delta = True
                                         reasoning_parts.append(delta["reasoning_content"])
+                                if has_delta:
+                                    now_out = time.time()
+                                    if t_first_out[0] is None:
+                                        t_first_out[0] = now_out
+                                    t_last_out[0] = now_out
                             yield chunk
                     finally:
                         if not recorded[0]:
@@ -1080,15 +1129,23 @@ async def chat_completions(request: Request):
                                     estimated = True
                                 except Exception:
                                     pass
-                            adapter.record(True, latency=latency,
+                            if t_last_out[0] is not None:
+                                # 短回复可能全落在一帧里：从请求发出到末个输出增量计时，
+                                # 才能把上游生成时间算进来；否则只看增量窗口会接近 0。
+                                gen_sec = max(0.0, t_last_out[0] - t0)
+                            else:
+                                gen_sec = max(0.0, time.time() - t0)
+                            output_tps = _output_tps(usage_seen["completion_tokens"], gen_sec)
+                            adapter.record(True, latency=gen_sec,
                                            prompt_tokens=usage_seen["prompt_tokens"],
                                            completion_tokens=usage_seen["completion_tokens"])
                             _log_recent(cid, True,
                                         prompt=usage_seen["prompt_tokens"],
                                         completion=usage_seen["completion_tokens"],
-                                        latency=latency, resolved=resolved,
+                                        latency=gen_sec, resolved=resolved,
                                         estimated=estimated,
-                                        msg_id=usage.get("_msg_id") or "")
+                                        msg_id=usage.get("_msg_id") or "",
+                                        output_tps=output_tps)
                             # 时序诊断：本轮送出去的 assistant 指纹 + rc 长度。
                             # 用 content 拼回文本（多段）与空 tool_calls 算指纹，
                             # 与下一轮客户端发回的历史消息配对。
@@ -1115,6 +1172,7 @@ async def chat_completions(request: Request):
                 resp = StreamingResponse(relay(), media_type="text/event-stream",
                                          headers=headers)
                 return resp
+            output_tps = _output_tps(usage.get("completion_tokens"), latency)
             adapter.record(True, latency=latency,
                            prompt_tokens=usage.get("prompt_tokens"),
                            completion_tokens=usage.get("completion_tokens"))
@@ -1122,7 +1180,8 @@ async def chat_completions(request: Request):
                         prompt=usage.get("prompt_tokens") or 0,
                         completion=usage.get("completion_tokens") or 0,
                         latency=latency, resolved=resolved,
-                        msg_id=usage.get("_msg_id") or "")
+                        msg_id=usage.get("_msg_id") or "",
+                        output_tps=output_tps)
             try:
                 _msg = ((result or {}).get("choices") or [{}])[0].get("message") or {}
                 _v = rc_trace.response_view(_msg)
@@ -1135,6 +1194,8 @@ async def chat_completions(request: Request):
             except Exception:  # noqa: BLE001
                 pass
             headers = {"X-Bridge-Source": cid, "X-Bridge-Via": via}
+            if output_tps > 0:
+                headers["X-Output-Tps"] = "%.1f" % output_tps
             headers.update(virtual_headers)
             resp = JSONResponse(content=result, headers=headers)
             return _cors(resp)

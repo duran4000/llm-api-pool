@@ -10,8 +10,8 @@ import time
 APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app")
 sys.path.insert(0, APP)
 
-from zl_direct_auth import (  # noqa: E402
-    ZlDirectAuth, DirectAuthError, _b64u, _b64u_dec, _json_b64u,
+from zhanlu_auth import (  # noqa: E402
+    ZhanluDirectAuth, DirectAuthError, _b64u, _b64u_dec, _json_b64u,
     DEFAULT_GATEWAY,
 )
 
@@ -63,7 +63,7 @@ def t_real_decrypt():
     op, _ = fake_opener_factory(calls)
     with tempfile.TemporaryDirectory() as td:
         cache = os.path.join(td, "token.json")
-        a = ZlDirectAuth(base_dir=BASE, opener=op, token_cache=cache)
+        a = ZhanluDirectAuth(base_dir=BASE, opener=op, token_cache=cache)
         tok = a.access_token()
         check("解出 accessToken（假网络）", tok.startswith("FAKE_ACCESS_TOKEN_"), tok)
         check("refresh 只调一次", len(calls) == 1, len(calls))
@@ -84,7 +84,7 @@ def t_dpop_proof():
     calls = []
     op, _ = fake_opener_factory(calls)
     with tempfile.TemporaryDirectory() as td:
-        a = ZlDirectAuth(base_dir=BASE, opener=op,
+        a = ZhanluDirectAuth(base_dir=BASE, opener=op,
                          token_cache=os.path.join(td, "t.json"))
         a.access_token()
         url = DEFAULT_GATEWAY + "/v1/models"
@@ -116,19 +116,19 @@ def t_refresh_cache():
     op, st = fake_opener_factory(calls)
     with tempfile.TemporaryDirectory() as td:
         cache = os.path.join(td, "t.json")
-        a = ZlDirectAuth(base_dir=BASE, opener=op, token_cache=cache)
+        a = ZhanluDirectAuth(base_dir=BASE, opener=op, token_cache=cache)
         a.access_token()
         check("首次刷新", st["refresh_calls"] == 1)
         check("二次命中缓存不刷新", a.access_token().startswith("FAKE_ACCESS") and
               st["refresh_calls"] == 1)
-        b = ZlDirectAuth(base_dir=BASE, opener=op, token_cache=cache)
+        b = ZhanluDirectAuth(base_dir=BASE, opener=op, token_cache=cache)
         check("新实例从缓存恢复 token（无需刷新）",
               b.access_token().startswith("FAKE_ACCESS") and st["refresh_calls"] == 1)
 
 
 def t_no_leak():
     print("== 敏感值不落盘/不进异常 ==")
-    src = open(os.path.join(APP, "zl_direct_auth.py"), encoding="utf-8").read()
+    src = open(os.path.join(APP, "zhanlu_auth.py"), encoding="utf-8").read()
     check("源码无 print token 语句", "print(token" not in src and "print(self._priv" not in src)
     check("异常信息不含 token 内容", "refreshToken" not in str(DirectAuthError("x")))
 

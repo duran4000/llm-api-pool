@@ -11,7 +11,7 @@
 消息末尾（messages 条数不变）。旧版按「逐条 hash 序列」判定必然 candidates=0，
 新旧任务并行。现按文本前缀判定，见 [G] 组。
 
-运行：C:/Python314/python.exe tests/test_zhanlu_stale_abort.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_stale_abort.py
 """
 import os
 import sys
@@ -21,9 +21,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
 sys.path.insert(0, str(ROOT / "app" / "adapters"))
 
-import zhanlu_sessions as zs  # noqa: E402
-import zhanlu  # noqa: E402
-from zhanlu import ZhanluAdapter  # noqa: E402
+import zhanlu_kilo_sessions as zs  # noqa: E402
+import zhanlu_kilo  # noqa: E402
+import zhanlu_kilo as zhanlu  # noqa: E402
+from zhanlu_kilo import ZhanluKiloAdapter  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -275,22 +276,22 @@ def test_trae_real_continue():
 # ---------------------------------------------------------------- D 配置
 def test_config():
     print("\n[D] 配置开关")
-    a = ZhanluAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent"})
+    a = ZhanluKiloAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent"})
     check("D1 默认开启", a.auto_abort_stale is True)
-    b = ZhanluAdapter.from_config("zl", {
+    b = ZhanluKiloAdapter.from_config("zl", {
         "name": "t", "zl_path": "/nonexistent", "auto_abort_stale": False})
     check("D2 显式关闭生效", b.auto_abort_stale is False)
     check("D3 long_task_timeout 不受影响",
           a.long_task_timeout == zhanlu.DEFAULT_LONG_TASK_TIMEOUT)
 
     from config_editor import validate_config
-    cfg = {"channels": [{"id": "zl", "kind": "zhanlu", "name": "t", "zl_path": ""}]}
+    cfg = {"channels": [{"id": "zl", "kind": "zhanlu_kilo", "name": "t", "zl_path": ""}]}
     clean, errors, _ = validate_config(cfg, old_cfg=cfg)
     zl = next(c for c in clean["channels"] if c["id"] == "zl")
     check("D4 校验默认写入 true", zl.get("auto_abort_stale") is True)
     check("D5 校验无错误", not errors, errors[:2])
 
-    cfg2 = {"channels": [{"id": "zl", "kind": "zhanlu", "name": "t",
+    cfg2 = {"channels": [{"id": "zl", "kind": "zhanlu_kilo", "name": "t",
                           "zl_path": "", "auto_abort_stale": False}]}
     clean2, errors2, _ = validate_config(cfg2, old_cfg=cfg2)
     zl2 = next(c for c in clean2["channels"] if c["id"] == "zl")
@@ -320,7 +321,7 @@ class SpyRegistry(zs.SessionRegistry):
 
 
 def _mk_adapter(events, auto=True):
-    a = ZhanluAdapter.from_config("zl", {
+    a = ZhanluKiloAdapter.from_config("zl", {
         "name": "t", "zl_path": "/nonexistent", "auto_abort_stale": auto})
     a._ensure_server = lambda: ("http://127.0.0.1:49999", "Basic x")
     a._new_session = lambda base, auth: (events.append("new_session") or {"id": "sid_new"})
@@ -454,7 +455,7 @@ def test_no_other_channel_impact():
     print("\n[F] 不影响其他通道")
     import official  # noqa: F401
     src = Path(ROOT / "app" / "adapters" / "official.py").read_text("utf-8")
-    check("F1 其他通道不引用登记表", "zhanlu_sessions" not in src)
+    check("F1 其他通道不引用登记表", "zhanlu_kilo_sessions" not in src)
     routes_src = Path(ROOT / "app" / "routes.py").read_text("utf-8")
     check("F2 routes 未改动断开链路", "SSE disconnect" in routes_src)
     check("F3 单例存在", zs.ACTIVE_SESSIONS is not None)
@@ -510,7 +511,7 @@ def test_replay_dedupe():
               bool(_dedup_text.strip())
               and "<!--zl-progress-->" in _dedup_text
               and result["choices"][0]["finish_reason"] == "stop"
-              and ZhanluAdapter._strip_progress(_dedup_text).strip() == ""
+              and ZhanluKiloAdapter._strip_progress(_dedup_text).strip() == ""
               and usage["prompt_tokens"] == 0
               and usage["completion_tokens"] == 0
               and usage["total_tokens"] == 0
@@ -548,10 +549,10 @@ def test_replay_dedupe():
 
     # H14~H16 配置链路
     from config_editor import validate_config
-    d = ZhanluAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent"})
+    d = ZhanluKiloAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent"})
     check("H14 去重默认开、保活默认 60s",
           d.dedupe_replay is True and d.silent_keepalive_sec == 60.0)
-    cfg = {"channels": [{"id": "zl", "kind": "zhanlu", "name": "t",
+    cfg = {"channels": [{"id": "zl", "kind": "zhanlu_kilo", "name": "t",
                          "zl_path": "", "dedupe_replay": False,
                          "silent_keepalive_sec": 0}]}
     clean, errors, _ = validate_config(cfg, old_cfg=cfg)
@@ -559,7 +560,7 @@ def test_replay_dedupe():
     check("H15 校验保留显式关闭值",
           zl.get("dedupe_replay") is False and zl.get("silent_keepalive_sec") == 0.0
           and not errors, (zl, errors[:2]))
-    cfg_bad = {"channels": [{"id": "zl", "kind": "zhanlu", "name": "t",
+    cfg_bad = {"channels": [{"id": "zl", "kind": "zhanlu_kilo", "name": "t",
                              "zl_path": "", "silent_keepalive_sec": -1}]}
     _, errors_bad, _ = validate_config(cfg_bad, old_cfg=cfg_bad)
     check("H16 负数保活间隔被拦下", any("silent_keepalive_sec" in e for e in errors_bad),
@@ -570,22 +571,22 @@ def test_progress_as_content_config():
     """[I] 进度双通道配置项：默认关、可热重载切回、校验链路完整。"""
     print("\n[I] progress_as_content 配置")
     from config_editor import validate_config
-    a = ZhanluAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent"})
+    a = ZhanluKiloAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent"})
     check("I1 adapter 默认关闭双通道", a.progress_as_content is False)
-    b = ZhanluAdapter.from_config("zl", {
+    b = ZhanluKiloAdapter.from_config("zl", {
         "name": "t", "zl_path": "/nonexistent", "progress_as_content": True})
     check("I2 显式打开生效", b.progress_as_content is True)
     check("I3 与既有开关互不干扰",
           b.auto_abort_stale is True and b.dedupe_replay is True
           and b.silent_keepalive_sec == zhanlu.DEFAULT_SILENT_KEEPALIVE_SEC)
 
-    cfg = {"channels": [{"id": "zl", "kind": "zhanlu", "name": "t", "zl_path": ""}]}
+    cfg = {"channels": [{"id": "zl", "kind": "zhanlu_kilo", "name": "t", "zl_path": ""}]}
     clean, errors, _ = validate_config(cfg, old_cfg=cfg)
     zl = next(c for c in clean["channels"] if c["id"] == "zl")
     check("I4 校验写入默认 false", zl.get("progress_as_content") is False)
     check("I5 校验无错误", not errors, errors[:2])
 
-    cfg2 = {"channels": [{"id": "zl", "kind": "zhanlu", "name": "t",
+    cfg2 = {"channels": [{"id": "zl", "kind": "zhanlu_kilo", "name": "t",
                           "zl_path": "", "progress_as_content": True,
                           "silent_keepalive_sec": 240}]}
     clean2, errors2, _ = validate_config(cfg2, old_cfg=cfg2)
@@ -593,7 +594,7 @@ def test_progress_as_content_config():
     check("I6 校验保留 true", zl2.get("progress_as_content") is True)
     check("I7 校验不误改保活间隔", zl2.get("silent_keepalive_sec") == 240.0)
     check("I8 校验无错误", not errors2, errors2[:2])
-    c = ZhanluAdapter.from_config("zl", zl2)
+    c = ZhanluKiloAdapter.from_config("zl", zl2)
     check("I9 校验结果可直接构造 adapter", c.progress_as_content is True
           and c.silent_keepalive_sec == 240.0)
 

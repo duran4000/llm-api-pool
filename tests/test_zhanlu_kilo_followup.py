@@ -13,7 +13,7 @@ Zhanlu 续接指令卡死规避回归测试
   F3 多轮消息只看末条；assistant 末条不标记
   F4 system 合并后仍能识别续接末条
 
-运行：C:/Python314/python.exe tests/test_zhanlu_followup.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_followup.py
 """
 import os
 import sys
@@ -21,7 +21,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app", "adapters"))
 
-import zhanlu as zmod
+import zhanlu_kilo as zmod
 
 PASS = 0
 FAIL = 0
@@ -38,7 +38,7 @@ def check(name, cond, detail=""):
 
 
 def marked(msgs):
-    parts = zmod.ZhanluAdapter._messages_to_parts(msgs)
+    parts = zmod.ZhanluKiloAdapter._messages_to_parts(msgs)
     return "请求说明" in "".join(p["text"] for p in parts)
 
 

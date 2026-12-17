@@ -20,6 +20,7 @@ sys.path.insert(0, str(APP_DIR))
 
 from common import setup_logging, RecentBuffer  # noqa: E402
 from config_paths import resolve_config_path, resolve_logs_dir  # noqa: E402
+from config_editor import (normalize_legacy_kinds, KIND_SCHEMA)  # noqa: E402
 from token_ledger import TokenLedger  # noqa: E402
 from client_origin import OriginResolver  # noqa: E402
 from pool import ChannelPool  # noqa: E402
@@ -62,7 +63,16 @@ if CONFIG_MIGRATE_NOTE:
 
 def load_config(path=CONFIG_PATH):
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        cfg = json.load(f)
+    # 旧配置的 kind 命名迁移（zhanlu -> zhanlu_kilo、zhanlu1 -> zhanlu）。
+    # 这里是内存兜底迁移；磁盘写回由启动时的 _migrate_config_file(CONFIG_PATH) 负责
+    #（仅确有旧 kind 时才写，且 save_config 自带 .bak 备份）。
+    if isinstance(cfg, dict):
+        cfg, changed = normalize_legacy_kinds(cfg)
+        if changed:
+            log.info("配置 kind 已按新命名迁移（Kilo=zhanlu_kilo, 直连=zhanlu），"
+                     "下次保存配置时写回 kind_schema=%s", KIND_SCHEMA)
+    return cfg
 
 
 def load_config_safe(path=CONFIG_PATH):
@@ -73,6 +83,32 @@ def load_config_safe(path=CONFIG_PATH):
         return {}, str(e)
 
 
+def _migrate_config_file(path):
+    """启动时把磁盘上的旧 kind（zhanlu/zhanlu1）迁移成新命名并写回。
+
+    仅当确有旧 kind 时才写盘（save_config 自带 .bak 备份）；
+    有顶层 kind_schema=2 标记的配置直接跳过，幂等。
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return False
+    cfg, changed = normalize_legacy_kinds(raw)
+    if not changed:
+        return False
+    try:
+        from config_editor import save_config
+        save_config(cfg, path)
+        log.info("配置 kind 已迁移写盘：Kilo 桥接=zhanlu_kilo，直连=zhanlu（kind_schema=%s）",
+                 KIND_SCHEMA)
+        return True
+    except Exception as exc:  # noqa: BLE001 - 写盘失败仍可继续用内存迁移结果启动
+        log.warning("配置 kind 迁移写盘失败（已用内存迁移结果继续）：%r", exc)
+        return False
+
+
+_migrate_config_file(CONFIG_PATH)
 CONFIG, CONFIG_ERR = load_config_safe()
 
 HOST = CONFIG.get("host", "127.0.0.1")

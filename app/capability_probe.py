@@ -201,25 +201,31 @@ class CapabilityProbe:
                 self._cache[key] = out
             return out
 
-        # zhanlu 经 zl CLI 转发：适配器过去只取 text 部件，图片根本没送到上游，
+        # zhanlu_kilo 经 zl CLI 转发：适配器过去只取 text 部件，图片根本没送到上游，
         # 用极小请求 + prompt_tokens 判能力必然假阴性（还会真的起一个 Kilo 会话）。
         # zl serve /provider 已给出权威的 capabilities.input.*，直接采信。
-        if (getattr(adapter, "kind", "") == "zhanlu"
-                and hasattr(adapter, "meta_for")):
+        # zhanlu 直连同理：全量多模态探测每轮 4+ 分钟（每组都要走一次模型推理），
+        # 且上游对非法 image_url / input_audio 回 HTTP 200 + null，不再靠极小请求，
+        # 改用直连网关 /gateway/v1/model/info 的 modalities.input。
+        kind = getattr(adapter, "kind", "")
+        if kind in ("zhanlu_kilo", "zhanlu") and hasattr(adapter, "meta_for"):
             info = adapter.meta_for(model) or {}
             inp = info.get("input") or {}
             if inp:
+                src = ("zl /provider capabilities.input" if kind == "zhanlu_kilo"
+                       else "直连 /gateway/v1/model/info modalities.input")
                 caps = ["text"] + [k for k in ("image", "audio", "video")
                                    if inp.get(k)]
                 results = {k: {"ok": bool(inp.get(k)),
                                "accepted": bool(inp.get(k)),
-                               "detail": "zl /provider capabilities.input.%s=%s"
-                                         % (k, bool(inp.get(k)))}
+                               "detail": "%s.%s=%s" % (src, k, bool(inp.get(k)))}
                            for k in ("image", "audio")}
                 out = {"ok": True, "model": model, "cid": cid,
                        "capabilities": caps, "results": results,
                        "image_data_uri": True if inp.get("image") else None,
-                       "detail": "按 zl /provider 官方元数据判定（未发极小请求）",
+                       "detail": "按 %s 官方元数据判定（未发极小请求）"
+                                 % ("zl /provider" if kind == "zhanlu_kilo"
+                                    else "直连 /gateway/v1/model/info"),
                        "checked_at": time.time(), "cached": False}
                 with self._lock:
                     self._cache[key] = out

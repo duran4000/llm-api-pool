@@ -17,7 +17,7 @@ POST /admin/api/guard/clear  手动解除 web 风控
 POST /admin/api/affinity/clear 清空会话亲和
 POST /admin/api/breaker/reset 复位所有熔断器
 POST /admin/api/stats/reset   重置性能统计（调用/健康度/探测）；token 与请求历史永不重置
-GET  /admin/api/overview      另含 zhanlu_sessions：未结束的 zhanlu 后台会话
+GET  /admin/api/overview      另含 zhanlu_sessions：未结束的 zhanlu(Kilo) 后台会话
 POST /admin/api/zhanlu/sessions/{sid}/abort  按完整 sid 结束指定后台会话
 """
 import json
@@ -37,7 +37,7 @@ from context_probe import measure_context
 from quiet_gate import describe as describe_quiet, is_active as quiet_is_active
 from dynamic_rank import build_entry, entry_key
 from routes import aggregate_models
-from zhanlu_sessions import ACTIVE_SESSIONS
+from zhanlu_kilo_sessions import ACTIVE_SESSIONS
 
 router = APIRouter()
 
@@ -421,9 +421,11 @@ def admin_probe_models(cid: str, request: Request):
     if ch is None:
         raise HTTPException(status_code=404, detail="未知通道 %r" % cid)
     result = probe_channel(ch)
-    # zhanlu 的内置清单只带手写 context_length；用 zl serve /provider 的
-    # 官方模型元数据覆盖，避免把推测值显示成实测窗口。
-    if (ch.get("kind") or "").strip().lower() == "zhanlu":
+    # zhanlu_kilo（Kilo）/ zhanlu（直连）的内置清单只带手写 context_length；
+    # 分别用 zl serve /provider 与直连 /gateway/v1/model/info 的官方模型
+    # 元数据覆盖，避免把推测值显示成实测窗口。
+    kind = (ch.get("kind") or "").strip().lower()
+    if kind in ("zhanlu_kilo", "zhanlu"):
         adapter = request.app.state.pool.by_id(cid)
         if adapter is not None and hasattr(adapter, "meta_for"):
             used = 0
@@ -438,8 +440,10 @@ def admin_probe_models(cid: str, request: Request):
                     info["context"], inputs or "text")
                 used += 1
             if used:
-                result["note"] = ("来源：zl serve /provider 官方模型元数据"
-                                  "（%d 个模型的真实窗口与输入模态）" % used)
+                result["note"] = (
+                    ("来源：zl serve /provider 官方模型元数据" if kind == "zhanlu_kilo"
+                     else "来源：直连 /gateway/v1/model/info 官方模型元数据")
+                    + "（%d 个模型的真实窗口与输入模态）" % used)
     return JSONResponse(result)
 
 

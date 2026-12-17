@@ -19,6 +19,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app", "adapters"))
 
 from base import Adapter, UpstreamError, UPSTREAM_UNAVAILABLE, UPSTREAM_REJECTED
 from pool import ChannelPool
@@ -103,15 +104,15 @@ def main():
 
     # T6 zhanlu 适配器默认 timeout 与超时错误标志
     try:
-        import zhanlu as zmod
-        adapter = zmod.ZhanluAdapter("zhanlu", "Zhanlu", 8)
+        import zhanlu_kilo as zmod
+        adapter = zmod.ZhanluKiloAdapter("zhanlu", "Zhanlu", 8)
         check("T6 zhanlu 默认 timeout=90", adapter.timeout == 90.0, adapter.timeout)
     except Exception as e:
         # 环境差异时退化为检查源码文本
-        src = open(os.path.join(os.path.dirname(__file__), "..", "app", "adapters", "zhanlu.py"),
+        src = open(os.path.join(os.path.dirname(__file__), "..", "app", "adapters", "zhanlu_kilo.py"),
                    encoding="utf-8").read()
         check("T6 zhanlu 默认 timeout=90(源码)", "timeout=90.0" in src, repr(e))
-    src = open(os.path.join(os.path.dirname(__file__), "..", "app", "adapters", "zhanlu.py"),
+    src = open(os.path.join(os.path.dirname(__file__), "..", "app", "adapters", "zhanlu_kilo.py"),
                encoding="utf-8").read()
     check("T6 超时抛错带 no_breaker", "no_breaker=True" in src)
 

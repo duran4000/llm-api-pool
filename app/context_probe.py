@@ -3,7 +3,9 @@
 =====================================
 不猜、不读手写表：给上游发一个极小 prompt + 超大 max_tokens，
 让上游自己的 preflight / 参数校验把真实窗口写在报错里，再从报错文本里解析。
-zhanlu 无裸端点，改读 zl serve /provider 的官方 limit.context（source=provider-meta）。
+zhanlu_kilo（Kilo CLI 桥接）无裸端点，改读 zl serve /provider 的官方 limit.context；
+zhanlu（直连）同样不能靠 max_tokens 报错反推窗口，改读直连网关
+GET /gateway/v1/model/info 的官方 limit.context（两者 source=provider-meta）。
 
 两条通路：
 - mobilework：直接打本地代理（端口文件里读），绕开适配器自己的
@@ -251,8 +253,8 @@ def measure_context(adapter, model, timeout=TIMEOUT):
         return _probe_mobilework(adapter, model, timeout)
     if kind == "official":
         return _probe_official(adapter, model, timeout)
-    if kind == "zhanlu":
-        # Zhanlu 的鉴权与上游网关都在 zl CLI 内部，没有可供 preflight 探测的裸端点；
+    if kind == "zhanlu_kilo":
+        # Zhanlu Kilo CLI 的鉴权与上游网关都在 zl CLI 内部，没有可供 preflight 探测的裸端点；
         # 但 zl serve GET /provider 会给出权威的 limit.context，比手写 196608 可靠，
         # 也比「超大 max_tokens 骗上游报错」更贴近平实语义。标注 source=provider-meta，
         # 不冒充 preflight 实测。
@@ -265,4 +267,18 @@ def measure_context(adapter, model, timeout=TIMEOUT):
                        % (info["context"], info.get("output")))
         return _result(model, cid,
                        detail="未能读取 zl /provider 官方模型元数据，未测出上下文窗口")
+    if kind == "zhanlu":
+        # 直连网关的 /v1/chat/completions 对超大 max_tokens 只回泛化 400，
+        # 不披露 context；官方窗口在 GET /gateway/v1/model/info 的
+        # model_info.limit.context 里（zl.exe 客户端也读它）。同样标
+        # source=provider-meta，不冒充 preflight 实测。
+        getter = getattr(adapter, "meta_for", None)
+        info = getter(model) if getter is not None else None
+        if info and info.get("context"):
+            return _result(
+                model, cid, context=info["context"], method="provider-meta",
+                detail="直连 /gateway/v1/model/info 官方模型元数据：limit.context=%d，limit.output=%s"
+                       % (info["context"], info.get("output")))
+        return _result(model, cid,
+                       detail="未能读取直连 /gateway/v1/model/info 官方模型元数据，未测出上下文窗口")
     return _result(model, cid, detail="通道类型 %r 暂不支持上下文实测" % kind)

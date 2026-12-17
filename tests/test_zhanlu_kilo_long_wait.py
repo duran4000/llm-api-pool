@@ -6,7 +6,7 @@ Zhanlu 长任务等待超时回归测试。
 （实测 part 持续写到 1500s），成功记录与 token 全部丢失。
 本测试固化：只有 message POST 使用 long_task_timeout，其他请求仍用普通 timeout。
 
-运行：C:/Python314/python.exe tests/test_zhanlu_long_wait.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_long_wait.py
 """
 import sys
 from pathlib import Path
@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
 sys.path.insert(0, str(ROOT / "app" / "adapters"))
 
-import zhanlu as zhanlu_mod  # noqa: E402
-from zhanlu import DEFAULT_LONG_TASK_TIMEOUT, ZhanluAdapter  # noqa: E402
+import zhanlu_kilo as zhanlu_mod  # noqa: E402
+from zhanlu_kilo import DEFAULT_LONG_TASK_TIMEOUT, ZhanluKiloAdapter  # noqa: E402
 from config_editor import _validate_channel  # noqa: E402
 
 PASS = 0
@@ -40,7 +40,7 @@ def make_adapter(**cfg):
         "timeout": 600,
     }
     base.update(cfg)
-    return ZhanluAdapter.from_config("zl", base)
+    return ZhanluKiloAdapter.from_config("zl", base)
 
 
 def test_default_and_config():
@@ -57,7 +57,7 @@ def test_default_and_config():
 def test_config_editor_keeps_field():
     errors, warnings = [], []
     item = _validate_channel({
-        "id": "zhanlu", "kind": "zhanlu", "timeout": 600,
+        "id": "zhanlu", "kind": "zhanlu_kilo", "timeout": 600,
         "long_task_timeout": 43200,
     }, errors, warnings)
     check("配置校验保留长等待", item.get("long_task_timeout") == 43200,
@@ -66,7 +66,7 @@ def test_config_editor_keeps_field():
 
     errors2, warnings2 = [], []
     item2 = _validate_channel({
-        "id": "zhanlu", "kind": "zhanlu",
+        "id": "zhanlu", "kind": "zhanlu_kilo",
     }, errors2, warnings2)
     check("缺省补 24h", item2.get("long_task_timeout") == 86400,
           str(item2.get("long_task_timeout")))

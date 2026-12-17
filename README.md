@@ -153,7 +153,7 @@ web 通道有风控，跳过探测只标文本；视频暂无可靠最小样本�
 | 字段 | 说明 |
 |---|---|
 | `id` | 通道唯一 id（pool_channel 指定用） |
-| `kind` | `web` / `official` / `mobilework` / `zhanlu` |
+| `kind` | `web` / `official` / `mobilework` / `zhanlu_kilo`（本地 Kilo CLI 桥接）/ `zhanlu`（上游标准 API 直连） |
 | `priority` | 数字，1 最高优先级 |
 | `name` | 展示名 |
 
@@ -161,11 +161,17 @@ web 通道有风控，跳过探测只标文本；视频暂无可靠最小样本�
 - **official**：`api_key`/`base_url`/`timeout`。标准 OpenAI 格式，支持 function calling。
 - **mobilework**：`port_file`（MobileWork 动态端口文件）、`models`（模型映射表，内置
   `auto`/`coding`/`dsv4.1-flash` 默认值）、`timeout`。
-- **zhanlu**：`zl_path` / `agent` / `variant` / `models`（短名 -> `moma/xxx`）、
-  `long_task_timeout` / `auto_abort_stale` / `dedupe_replay` /
-  `silent_keepalive_sec` / `progress_as_content`。对外模型名为 `模型名@zhanlu`；
+- **zhanlu_kilo**（本地 Kilo CLI 桥接，`kind="zhanlu_kilo"`）：`zl_path` / `agent` / `variant` /
+  `models`（短名 -> `moma/xxx`）、`long_task_timeout` / `auto_abort_stale` /
+  `dedupe_replay` / `silent_keepalive_sec` / `progress_as_content` / `typewriter_cps`。
+  对外模型名为 `模型名@zhanlu-kilo`（通道 id 为 `zhanlu-kilo`）；
   `variant=none` 表示不启用模型变体（用默认参数）。
-- `web` / `mobilework` / `zhanlu` 是内置通道：可改名、可启停，不可删除或改类型。
+- **zhanlu**（上游标准 API 直连，`kind="zhanlu"`）：用本机登录凭据自签 DPoP 直连
+  `aigateway` 的 `/v1/chat/completions`，`gateway` 留空用默认地址、`models`（短名 ->
+  `moma/xxx`）。对外模型名为 `模型名@zhanlu`（通道 id 为 `zhanlu`）。
+  与官方客户端/`zhanlu-kilo` 互斥（refreshToken 轮换会互踢），只作为主用通道。
+  风险：自签 DPoP 可能违反服务条款，有封号风险。
+- `web` / `mobilework` / `zhanlu_kilo` / `zhanlu` 是内置通道：可改名、可启停，不可删除或改类型。
 
 ## 配置管理页面
 
@@ -258,12 +264,17 @@ llm-api-pool/
     model_health.py   # 模型级可用性：清单核对 + 真实成功率 + 可选极小探测
     dynamic_rank.py   # 动态选路排序（五层分档 + 优先模型，运行时视图不写盘）
     quiet_gate.py     # 安静时段判据（跨天/多区间/坏配置按未启用）
-    model_probe.py    # 模型自动探测（按供应商）
+    model_probe.py    # 模型自动探测（按供应商：probe_zhanlu_kilo / probe_zhanlu_direct）
     capability_probe.py # 首次加入资源池时一次性能力探测（带缓存）
     adapters/
       web.py          # DeepSeek 网页桥接（PoW/SSE/工具/风控）
       official.py     # 官方 DeepSeek API
       mobilework.py   # MobileWork 本地代理
+      zhanlu.py       # 湛卢上游标准 API 直连（DPoP，kind=zhanlu）
+      zhanlu_kilo.py  # 湛卢本地 Kilo CLI 桥接（zl serve，kind=zhanlu_kilo）
+    zhanlu_auth.py    # 直连鉴权：本机凭据解密 + DPoP 自签 + refreshToken 轮换
+    zhanlu_kilo_sessions.py  # Kilo 活跃会话登记 / 重复请求识别
+    zhanlu_kilo_progress.py  # Kilo 长任务进度读取（zhanlu.db 只读）
     web_proto/        # wasm + tokenizer（web 通道依赖）
     ui/admin.html     # 管理面板
   config.example.json

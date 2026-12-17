@@ -46,10 +46,11 @@ def test_reset_stats_accumulates_tokens_after_reset():
     print("OK tokens accumulate across reset")
 
 
-def test_model_probe_zhanlu_registered():
+def test_model_probe_zhanlu_kilo_registered():
     import model_probe
-    assert "zhanlu" in model_probe._PROBES, "zhanlu 必须注册模型探测，否则清单核对计为失败"
-    out, note, err = model_probe.probe_zhanlu({"kind": "zhanlu", "id": "zhanlu"})
+    assert "zhanlu_kilo" in model_probe._PROBES, "zhanlu_kilo 必须注册模型探测，否则清单核对计为失败"
+    assert "zhanlu" in model_probe._PROBES, "zhanlu（直连）必须注册模型探测"
+    out, note, err = model_probe.probe_zhanlu_kilo({"kind": "zhanlu_kilo", "id": "zhanlu-kilo"})
     assert not err, err
     ids = {m["id"] for m in out}
     # 2026-12-15 起与其他供应商一致：探测清单报裸名，对外由 @zhanlu 限定
@@ -63,5 +64,5 @@ def test_model_probe_zhanlu_registered():
 if __name__ == "__main__":
     test_reset_stats_keeps_tokens()
     test_reset_stats_accumulates_tokens_after_reset()
-    test_model_probe_zhanlu_registered()
+    test_model_probe_zhanlu_kilo_registered()
     print("ALL PASS")

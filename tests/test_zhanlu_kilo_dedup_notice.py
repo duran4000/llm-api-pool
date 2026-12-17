@@ -7,7 +7,7 @@
   N4 usage 全 0 且带 _dedup 标记 → routes 不会把它估算成 completion token
   N5 正常结果（非去重）的 usage 没有 _dedup 标记
 
-运行：C:/Python314/python.exe tests/test_zhanlu_dedup_notice.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_dedup_notice.py
 """
 import json
 import os
@@ -18,8 +18,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
 sys.path.insert(0, str(ROOT / "app" / "adapters"))
 
-from zhanlu import ZhanluAdapter  # noqa: E402
-from zhanlu_sessions import fingerprint  # noqa: E402
+from zhanlu_kilo import ZhanluKiloAdapter  # noqa: E402
+from zhanlu_kilo_sessions import fingerprint  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -60,7 +60,7 @@ def parse_stream(chunks):
 
 def test_notice():
     print("== N1 去重响应非空提示 ==")
-    chunks, out_model, usage = ZhanluAdapter._duplicate_result(True, "demo")
+    chunks, out_model, usage = ZhanluKiloAdapter._duplicate_result(True, "demo")
     check("模型名透传", out_model == "demo", out_model)
     deltas, finishes, done = parse_stream(chunks)
     content = "".join(d.get("content", "") for d in deltas)
@@ -73,7 +73,7 @@ def test_notice():
           and usage["completion_tokens"] == 0 and usage["total_tokens"] == 0, str(usage))
     check("usage 带 _dedup", usage.get("_dedup") is True, str(usage))
 
-    nonstream, model2, usage2 = ZhanluAdapter._duplicate_result(False, "demo")
+    nonstream, model2, usage2 = ZhanluKiloAdapter._duplicate_result(False, "demo")
     msg = (nonstream.get("choices") or [{}])[0].get("message") or {}
     check("非流式 content 非空", bool((msg.get("content") or "").strip()), repr(msg))
     check("非流式带标记", "<!--zl-progress-->" in (msg.get("content") or ""))
@@ -82,8 +82,8 @@ def test_notice():
 
 def test_strip_and_fp():
     print("== N2/N3 剥离与指纹 ==")
-    notice = ZhanluAdapter._DEDUP_NOTICE
-    stripped = ZhanluAdapter._strip_progress(notice)
+    notice = ZhanluKiloAdapter._DEDUP_NOTICE
+    stripped = ZhanluKiloAdapter._strip_progress(notice)
     check("strip 后为空（不进 Kilo 上下文）", stripped.strip() == "", repr(stripped))
 
     base = [
@@ -104,12 +104,12 @@ def test_strip_and_fp():
 
     # 未闭合标记按原逻辑丢弃尾段，同样不污染
     half = "\n<!--zl-progress-->\n[提示] 未闭合"
-    check("未闭合标记被剥离", ZhanluAdapter._strip_progress(half).strip() == "")
+    check("未闭合标记被剥离", ZhanluKiloAdapter._strip_progress(half).strip() == "")
 
 
 def test_stats_guard():
     print("== N4/N5 统计口径 ==")
-    chunks, _, usage = ZhanluAdapter._duplicate_result(True, "demo")
+    chunks, _, usage = ZhanluKiloAdapter._duplicate_result(True, "demo")
     deltas, _, _ = parse_stream(chunks)
     comp = "".join(d.get("content", "") for d in deltas)
     # 模拟 routes 的估算守卫：dedup 轮不把 comp 估算成 completion token

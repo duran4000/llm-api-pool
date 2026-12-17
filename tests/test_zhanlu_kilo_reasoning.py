@@ -11,7 +11,7 @@ Zhanlu reasoning 映射回归测试：
   {"type":"reasoning","text":"用户只说了 hi...","time":{...}}
   {"type":"text","text":"你好，我是湛卢...","time":{...}}
 
-运行：C:/Python314/python.exe tests/test_zhanlu_reasoning.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_reasoning.py
 """
 import json
 import sys
@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
 sys.path.insert(0, str(ROOT / "app" / "adapters"))
 
-from zhanlu import ZhanluAdapter  # noqa: E402
+from zhanlu_kilo import ZhanluKiloAdapter  # noqa: E402
 from base import UpstreamError  # noqa: E402
 
 PASS = 0
@@ -58,11 +58,11 @@ def test_extract_reasoning():
         {"type": "reasoning", "text": ""},
         {"type": "step-finish"},
     ]}
-    got = ZhanluAdapter._extract_reasoning(data)
+    got = ZhanluKiloAdapter._extract_reasoning(data)
     check("多段 reasoning 顺序拼接", got == "第一段思考。第二段思考。", repr(got))
-    check("无 reasoning 返回空串", ZhanluAdapter._extract_reasoning(
+    check("无 reasoning 返回空串", ZhanluKiloAdapter._extract_reasoning(
         {"parts": [{"type": "text", "text": "x"}]}) == "")
-    check("parts 为空返回空串", ZhanluAdapter._extract_reasoning({}) == "")
+    check("parts 为空返回空串", ZhanluKiloAdapter._extract_reasoning({}) == "")
 
     # 真实根因：GET /session/{sid}/message 返回消息 list，多轮 reasoning 散在各条
     history = [
@@ -76,13 +76,13 @@ def test_extract_reasoning():
             {"type": "reasoning", "text": "删除成功，收尾。"},
             {"type": "text", "text": "DONE"}, {"type": "step-finish"}]},
     ]
-    got = ZhanluAdapter._extract_reasoning(history)
+    got = ZhanluKiloAdapter._extract_reasoning(history)
     check("多轮历史 reasoning 汇总", got == "先确认路径。删除成功，收尾。", repr(got))
 
 
 def test_chat_uses_history_for_reasoning():
     """核心回归：chat 走 GET 拿完整历史，POST 只回最后一条也要拿到中间 reasoning。"""
-    a = ZhanluAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent/zl.exe"})
+    a = ZhanluKiloAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent/zl.exe"})
     post_result = {"info": {"tokens": {"input": 10, "output": 3, "reasoning": 10}},
                    "parts": [{"type": "step-start"}, {"type": "text", "text": "DONE"},
                              {"type": "step-finish"}]}
@@ -118,7 +118,7 @@ def test_chat_uses_history_for_reasoning():
 
 def test_chat_history_failure_falls_back():
     """GET 历史失败时退回单条 result 提取，不影响主流程。"""
-    a = ZhanluAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent/zl.exe"})
+    a = ZhanluKiloAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent/zl.exe"})
     post_result = {"info": {"tokens": {"input": 1, "output": 1}},
                    "parts": [{"type": "reasoning", "text": "兜底思考"},
                              {"type": "text", "text": "ok"}]}
@@ -140,7 +140,7 @@ def test_chat_history_failure_falls_back():
 def test_stream_reasoning_order_and_content():
     reasoning = "用户只说了 hi，我应该简短回应。这是第二段，用来验证多切片拼接是否正确无丢失。"
     text = "你好，我是湛卢。有什么开发或安全相关的工作需要我处理？"
-    raw = b"".join(ZhanluAdapter._sse_chunks(text, "moma/deepseek-v4.1-flash", reasoning))
+    raw = b"".join(ZhanluKiloAdapter._sse_chunks(text, "moma/deepseek-v4.1-flash", reasoning))
     ds = deltas_of(raw)
 
     rseq = "".join(d["reasoning_content"] for d in ds if "reasoning_content" in d)
@@ -156,7 +156,7 @@ def test_stream_reasoning_order_and_content():
 
 def test_stream_without_reasoning():
     """无思考内容时不产生 reasoning_content 字段（兼容非 Thinking 模型）。"""
-    raw = b"".join(ZhanluAdapter._sse_chunks("hello world", "moma/glm-5.3"))
+    raw = b"".join(ZhanluKiloAdapter._sse_chunks("hello world", "moma/glm-5.3"))
     ds = deltas_of(raw)
     check("无 reasoning 字段", all("reasoning_content" not in d for d in ds))
     check("正文仍在", "".join(d.get("content", "") for d in ds) == "hello world")
@@ -164,7 +164,7 @@ def test_stream_without_reasoning():
 
 def test_chat_stream_carries_reasoning():
     """chat(stream=True) 把 result 的 reasoning 透传进 SSE。"""
-    a = ZhanluAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent/zl.exe"})
+    a = ZhanluKiloAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent/zl.exe"})
     fake = {"info": {"tokens": {"input": 10, "output": 5, "reasoning": 10}},
             "parts": [
                 {"type": "reasoning", "text": "思考：先确认问题。"},
@@ -184,7 +184,7 @@ def test_chat_stream_carries_reasoning():
 
 
 def test_chat_nonstream_carries_reasoning():
-    a = ZhanluAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent/zl.exe"})
+    a = ZhanluKiloAdapter.from_config("zl", {"name": "t", "zl_path": "/nonexistent/zl.exe"})
     fake = {"info": {"tokens": {"input": 10, "output": 5, "reasoning": 10}},
             "parts": [
                 {"type": "reasoning", "text": "真实抓取的思考文本"},

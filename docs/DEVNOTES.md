@@ -349,6 +349,16 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
   或对照组被明确拒绝，才算「真消费图片」；两者增量相同即判「当文本读，未消费」。
   `deepseek-v4-pro` 的 `model_pool[].capabilities` 已改回 `["text"]`。
   对照组只用于 image；audio 与无 usage 场景保持原判据。
+  **2026-12-17：zhanlu 直连改采信官方元数据**。直连对非法 `image_url`（对照组）
+  与 `input_audio` 回 **HTTP 200 + 响应体 `null`**（不是 4xx），`ZhanluAdapter.chat`
+  的 `data.get("usage")` 在 `data=None` 上抛 `AttributeError`，能力探测因此报
+  「audio 探测无法完成：'NoneType' object has no attribute 'get'」；而且每个模态都要
+  走一次模型推理，一轮 4+ 分钟。改法：① `adapters/zhanlu.py` 把 200+空/null
+  响应体按 `UPSTREAM_REJECTED` 抛出（不再漏 `AttributeError`，也不触发熔断）；
+  ② `capability_probe` 对 `kind == "zhanlu"` 与 `zhanlu_kilo` 一样走 `meta_for()`
+  采信 `/gateway/v1/model/info` 的 `modalities.input`，不发极小请求。实测 5 个模型：
+  deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3-flash / qwen3.6-35b-a3b =
+  text+image，glm-5.3 = text；`image_data_uri=True`；detail 注明「直连 /gateway/v1/model/info」。
 - **探测时机**：`app/capability_probe.py` 按 `(模型, 供应商)` 内存缓存，命中不联网。
   只有管理页「加入资源池」（首次加入）和显式「重测能力」(force) 会调用
   `POST /admin/api/model-pool/capabilities`；`check_all` / `model-health/check`
@@ -395,7 +405,7 @@ MobileWork 引擎插件给本地模型代理写 `x-msg-id`（用户轮锚，`msg
 本地代理还会接受 `x-mw-own-msg-id` / `x-mw-parent-msg-id`，但那是子代理场景的父轮归属，
 普通中转调用不需要带。
 
-#### 3.9.2 Zhanlu 本地 CLI 适配器（zhanlu.py，2026-12-14 新增）
+#### 3.9.2 Zhanlu 本地 Kilo CLI 适配器（zhanlu_kilo.py，2026-12-14 新增）
 
 Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe` CLI。接入要点：
 
@@ -529,7 +539,7 @@ Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe`
   SSE 生成器被关闭记 `SSE disconnect`、abort 调用记 begin/ok/failed。不触发就说明
   客户端 TCP 没断（Trae「结束对话」不等于关闭 HTTP 连接）；触发会写进 `pool.err.log`
   与管理页内存日志。
-- **状态**：代码已改，测试 `tests/test_zhanlu_long_wait.py` 14 PASS；00:33:51 已重启
+- **状态**：代码已改，测试 `tests/test_zhanlu_kilo_long_wait.py` 14 PASS；00:33:51 已重启
   （PID 60476），healthz 200，模型列表正常（auto-router 与两个 zhanlu 模型 @zhanlu）。
   未提交；旧 PID 69688 的两个 zl.exe 已随重启回收，当前只剩新服务自起的一个。
 
@@ -566,7 +576,7 @@ Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe`
     （被中断的 assistant 半截 / 续接指令），所以新请求一定更长；若允许等长，
     两个用相同提示词先后发起的独立对话会被后到者误判成前者的「继续」而误杀。
   - 失败模式固定为「漏清（旧任务多跑一会）」，绝不变成「杀错会话」。
-- **实现**：新增 `app/zhanlu_sessions.py`（`fingerprint()` + 线程安全的
+- **实现**：新增 `app/zhanlu_kilo_sessions.py`（`fingerprint()` + 线程安全的
   `SessionRegistry` + 进程内单例 `ACTIVE_SESSIONS`）。`chat()` 在 `_ensure_server()`
   之后、`_new_session()` 之前按严格前缀匹配并 abort 唯一旧会话（先结束后继续），
   随后 `register(sid, fp, self.abort_session)`；登记时绑定**创建该会话的
@@ -576,7 +586,7 @@ Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe`
 - **配置**：`auto_abort_stale`（bool，默认 true），`config_editor` 校验、
   管理页 zhanlu 区复选框、`config.example.json`、实际 `config.json` 均已同步。
   关掉即恢复纯被动等 TCP 断开。其他通道零改动。
-- **测试**：`tests/test_zhanlu_stale_abort.py` 44 项，重点固化 a/b 双活跃只清 a、
+- **测试**：`tests/test_zhanlu_kilo_stale_abort.py` 44 项，重点固化 a/b 双活跃只清 a、
   同提示词并列不清、等长平级请求不清、历史改写不清、先 abort 后 new_session、
   异常路径仍注销、开关关闭不清理。全量 36 个测试脚本通过。
 - **真实端到端验证（2026-12-15 08:18，PASS）**：重启后直接发两个真实长任务
@@ -613,7 +623,7 @@ Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe`
   **结论：Trae 的「继续」不追加新 message，而是把中断标记与「继续」塞回
   原来那条 user 消息末尾。** 按「messages 逐条 hash 序列 + 条数严格前缀」的
   旧指纹必然 candidates=0（条数不变、第 2 条 hash 已变）。
-- **修复**：`app/zhanlu_sessions.py` 的 `fingerprint()` 改为返回**规范化文本流**
+- **修复**：`app/zhanlu_kilo_sessions.py` 的 `fingerprint()` 改为返回**规范化文本流**
   （`role\x00content` 用 `\x00` join，**末尾绝不加分隔符**——否则旧文本末尾的
   `\x00` 会破坏同条 user 追加的前缀关系，这是改第一版时又踩到并修掉的坑）。
   `pick_victim()` 用 `cur.startswith(cand)` + 严格更短判定。
@@ -623,7 +633,7 @@ Zhanlu 是 Kilo Code 系 AI 编辑器（`X:/opengpt/Zhanlu`），内置 `zl.exe`
   ② 含 Trae 中断/续接标记（`[Request interrupted by user]` / `<user_input>`）。
   平级提示词的普通延长一律不算，`MIN_FINGERPRINT_LEN=200` 继续排除健康探测。
   「严格更短 + 唯一候选 + 0/≥2 不清」三条硬规则不变。
-- **测试**：`tests/test_zhanlu_stale_abort.py` 扩到 66 项，新增 [G] 组固化
+- **测试**：`tests/test_zhanlu_kilo_stale_abort.py` 扩到 66 项，新增 [G] 组固化
   09:03 真实形态（同条 user 追加、条数不变）、a/b 双活跃只清 a、同提示词并列、
   等长平级、**前缀式平级延长不误杀**、不同续接指令仍命中，以及 `chat()`
   集成走真实形态的 abort→new_session 顺序。全量 36 个测试脚本通过、
@@ -661,7 +671,7 @@ step 序列交替，还被新任务初始化清空）。
   300s 静默超时 + ~16s 首帧延迟。交叉验证：10:42 那轮 89s、10:53 那轮约
   257s 都未跨 300s，均未重放。
 - **为何静默 5 分钟**：zhanlu 的 `part` 表在 `Start-Sleep` 期间不更新（原会话
-  parts 只到 11:22:29 `tool running`），`ZhanluProgress.poll()` 双游标读不到
+  parts 只到 11:22:29 `tool running`），`ZhanluKiloProgress.poll()` 双游标读不到
   新行，`_emit_progress` 不发帧，`gen()` 每 15s 只 yield `: ping`（SSE 注释帧）。
   注释帧能重置 socket 读超时（当初修 4028 靠它），但**不是有效 `data:` 事件**，
   云端看门狗不认。
@@ -674,7 +684,7 @@ step 序列交替，还被新任务初始化清空）。
 90.04 / 213~219 / 421.83 / 479.94 / 603.00~603.03 / 1005.74 秒，属分档重试 +
 处理开销，不是单一 1000s 阈值。
 
-**方案 A（兜底，`zhanlu_sessions.py` + `chat()`）**：
+**方案 A（兜底，`zhanlu_kilo_sessions.py` + `chat()`）**：
 `select_duplicate(fp)` 找「指纹完全相等 + 长度 ≥200 + 会话年龄 ≥120s + 恰好
 1 个候选」的活跃会话；命中时 `chat()` 直接返回**空终态**（`_duplicate_result`，
 空 content + finish_reason=stop、usage 全 0），不建 session、不调 `/message`、
@@ -696,8 +706,8 @@ content 单通道、不设 `pushed_reasoning`。标记被 `fingerprint()` 与
 min=0）、`admin.html` 两个控件 + hint、`config.example.json`、实际 `config.json`
 都已补齐；Token 未动，不改记账口径（用户明确要求终止/被拦都不单独开口径）。
 
-**测试**：`tests/test_zhanlu_stale_abort.py` 加 [H] 组 16 项（82 PASS），
-`tests/test_zhanlu_heartbeat.py` 加 [K] 组（27 PASS）。
+**测试**：`tests/test_zhanlu_kilo_stale_abort.py` 加 [H] 组 16 项（82 PASS），
+`tests/test_zhanlu_kilo_heartbeat.py` 加 [K] 组（27 PASS）。
 止血：11:53:37/38 对两个重放 sid 调 `/abort` 返回 true，part 落
 `tool error 'Tool execution aborted'`，原任务未受影响。
 
@@ -726,7 +736,7 @@ Trae 不认、把 `reasoning_content` 压成单行，才加 `ZHANLU_PROGRESS_AS_
 更可能是云端渲染开关/缓存生效。
 
 **改法（配置项，可热重载切回）**：新增 zhanlu 通道配置 `progress_as_content`
-（默认 **false**）。`ZhanluAdapter.progress_as_content` 承载，
+（默认 **false**）。`ZhanluKiloAdapter.progress_as_content` 承载，
 `routes._zhanlu_stream_with_heartbeat` 按当次请求的 adapter 用
 `getattr(adapter, "progress_as_content", ZHANLU_PROGRESS_AS_CONTENT)` 读取，
 `_emit_progress` 据此决定是否补 content 帧；模块常量作为无该属性时的回退，
@@ -736,9 +746,9 @@ Trae 不认、把 `reasoning_content` 压成单行，才加 `ZHANLU_PROGRESS_AS_
 关闭后只走 `reasoning_content`；`_keepalive_content_frame()` 是独立路径，240s
 保活与 300s 看门狗防护、A 的去重、abort 逻辑、token 口径全不受影响。
 
-**测试**：`test_zhanlu_progress_slice.py` 32 PASS（F7 改为断回退默认与 adapter
-读取）、`test_zhanlu_heartbeat.py` 加 [P] 组 6 项（33 PASS）、
-`test_zhanlu_stale_abort.py` 加 [I] 组 9 项（91 PASS）；36 个脚本全通过，
+**测试**：`test_zhanlu_kilo_progress_slice.py` 32 PASS（F7 改为断回退默认与 adapter
+读取）、`test_zhanlu_kilo_heartbeat.py` 加 [P] 组 6 项（33 PASS）、
+`test_zhanlu_kilo_stale_abort.py` 加 [I] 组 9 项（91 PASS）；36 个脚本全通过，
 `py_compile` OK，实际配置校验 0 错误。代码改动需重启加载，未提交、未推送。
 
 #### 3.9.9 模型名统一为「模型名@通道」+ zhanlu 内置化（2026-12-15）
@@ -749,9 +759,9 @@ Trae 不认、把 `reasoning_content` 压成单行，才加 `ZHANLU_PROGRESS_AS_
 「模型身份 = 模型名 + 供应商」的口径冲突。
 
 **改法**：彻底删除「模型名前缀」机制，只保留裸模型名。
-- `ZhanluAdapter` 去掉 `name_prefix` 参数/属性，`list_models()` 上报裸名，
+- `ZhanluKiloAdapter` 去掉 `name_prefix` 参数/属性，`list_models()` 上报裸名，
   `_resolve()` 直接按裸名或 `moma/xxx` 查表；`from_config` 不再读该字段。
-- `model_probe.probe_zhanlu`、`config_editor._validate_channel`（保存时
+- `model_probe.probe_zhanlu_kilo`、`config_editor._validate_channel`（保存时
   `pop` 掉历史残留字段）、`admin.html`（删除输入框/填充/保存/hint）、
   `config.example.json` 同步；运行中配置删掉该字段、model_pool 的 4 个条目去前缀。
 - **统计迁移**：磁盘 `token_ledger.json` 的 `by_model` 里 zhanlu 通道的旧明细
@@ -906,7 +916,7 @@ cid→底色与全局色表全部一致；36 个 Python 测试脚本全通过。
 
 现象：zhanlu 的思考与正文成块出现。三层成因——`POST /session/{id}/message`
 一次性返回完整 JSON（`?stream=true` 亦然）；`_sse_chunks` 虽按 24 字切片，但同步
-`for` 连续 yield、Starlette 一次 flush；`ZhanluProgress.poll()` 每 15s 只给事件级
+`for` 连续 yield、Starlette 一次 flush；`ZhanluKiloProgress.poll()` 每 15s 只给事件级
 整段 part。**上游没有 token 级流**，故只能本地伪造时间分布（方案 A）。
 
 - 通道新增 `typewriter_cps`（字/秒，0 关闭，默认 45），adapter 上
@@ -953,7 +963,7 @@ zhanlu 会话」，`zl serve` 侧孤儿任务不在其中。改了 `admin_routes
 
 补（2026-12-16）：为区分多个活跃会话，登记表增加展示用 `meta`。
 `OriginResolver` 在请求刚进来时解析出的来源进程（如 `Trae CN.exe`）经
-`chat_completions` → zhanlu 分支 → `ZhanluAdapter.chat(origin=...)` →
+`chat_completions` → zhanlu 分支 → `ZhanluKiloAdapter.chat(origin=...)` →
 `ACTIVE_SESSIONS.register(meta=...)` 落到登记表；`describe_request()` 从
 messages 只提取 `caller / title / workspace / model`：
 title 是**首条 user 消息剥离 `<system-reminder>` 等注入块后截前 80 字的任务摘要**
@@ -982,7 +992,7 @@ Trae 却一个字都没显示：`errorCode=3003, errorMessage=llm response empty
    **用户点「继续」只是拿到又一次空流**，而原任务一直在跑（17:21:33 才 finished，
    最终回复 1436 字完整落库），所以出现「总览页显示运行中、Trae 却报错」的分裂。
 
-**修复**（`app/adapters/zhanlu.py`、`app/routes.py`）：
+**修复**（`app/adapters/zhanlu_kilo.py`、`app/routes.py`）：
 - `_duplicate_result()` 改为返回**非空 content**：一段包在 `<!--zl-progress-->...
   <!--/zl-progress-->` 里的短提示「重复的自动重试请求已跳过」。Trae 收到非空正文
   后 round 正常收尾，不再判 empty stream；标记让提示在下一轮回传时被
@@ -1001,46 +1011,173 @@ Trae 却一个字都没显示：`errorCode=3003, errorMessage=llm response empty
   `<!--zl-progress-->` 半截标记和围栏乱入正文（「代码和文字混在一起」）。
   配置已备份为 `config.json.bak_before_progress_off_*`。
 
-回归 `tests/test_zhanlu_dedup_notice.py` 18 项：非空提示/标记/usage/_dedup、
+回归 `tests/test_zhanlu_kilo_dedup_notice.py` 18 项：非空提示/标记/usage/_dedup、
 strip 后为空、逐字重放指纹一致 vs 带提示指纹不同、统计不虚增。
 
-#### 3.9.15 zhanlu1 直连通道（实验，2026-12-16）
+#### 3.9.15 zhanlu 直连通道（原 zhanlu1，2026-12-16）
 
-**来源**：外部交接文档 `HANDOFF.md`（用户自行引入），主张绕开湛卢客户端的
-agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 OpenAI 接口。
-用户确认用自己账号/自己额度实现，作为主用通道，其余通道作冷备份不同时启用。
+**来源与当前身份**：方案最初来自外部交接文档 `HANDOFF.md`（用户自行引入，仓库未跟踪），
+主张绕开湛卢客户端的 agent 中间层，用本机登录凭据直调上游 `aigateway` 的标准 OpenAI
+接口。该文档的可用内容已全部吸收进本节，原文已于 2026-12-16 删除，不再保留。
+实现完成后按用户要求做了标识对调：
 
-**原理（我们只做本机凭据复用，不碰服务端）**
-- `auth_zhanlu.json` 用 `.zhanlu-auth.key`（32B）做 AES-256-GCM 加密；
-  profile 的 AAD 是 `zhanlu-profile-v2`，device 私钥是 `zhanlu-device-v1`。
-  解出 `cloudSession.refreshToken` / `cloudBaseUrl` / `gateways` 与 ES256(P-256)
-  设备私钥（含裸 d）。
-- 自签 DPoP proof：`htm/htu/iat/jti/ath`，ES256 **P1363 裸签名（r||s，64B）**
-  —— cryptography 默认出 DER，必须 `decode_dss_signature` 后拼 r+s，否则上游 401
-  `INVALID_PROOF`；`htu` 必须与实际 URL 一字不差，每次 jti 唯一防 `PROOF_REPLAYED`。
-- `POST {cloudBaseUrl}/api/client-auth/refresh` 用 refreshToken + DPoP 换
-  accessToken（15min）；每次返回会轮换 refreshToken（旧的立即失效）。
-  模型请求带 `Authorization: DPoP <token>` + `DPoP: <proof>` + `X-ZL-Credential-ID: official`。
+| 通道 | 对外 id / 模型后缀 | 内部 `kind` | 当前状态 |
+| --- | --- | --- | --- |
+| 本地 Kilo CLI 桥接 | `zhanlu-kilo` / `模型@zhanlu-kilo` | `zhanlu_kilo` | 停用（冷备份） |
+| 上游标准 API 直连 | `zhanlu` / `模型@zhanlu` | `zhanlu` | **启用、已实测** |
 
-**实现边界与安全约束**
-- `app/zl_direct_auth.py`：解密/DPoP/refresh，线程安全，accessToken 提前 90s 刷新；
-  token/私钥只在内存，**绝不进日志/异常**。轮换后的 refreshToken 只写本模块
-  `.direct-token.json`（0600），**不回写官方 auth 文件**——避免与仍在线的官方
-  客户端争用会轮换的 refreshToken（HANDOFF.md 第 249 行明确警告「只能一处跑」）。
-- `app/adapters/zhanlu1.py`：标准 OpenAI 直连，短名→`moma/xxx`，SSE 原样透传；
-  没有 session/进度/静默保活/abort/打字机那一套（那些是 agent 中间层的产物）。
-  4xx→Rejected、401/403/429/5xx→Unavailable，HTTPError 保留状态码与 body。
-  `http_post`/`opener` 可注入，测试全程不触网、不用真实 token。
-- 工厂/config_editor/admin 均已注册；zhanlu1 列为 PROTECTED_KINDS（不可删/改类型）；
-  运行配置与 example 都加了通道，**默认 `enabled:false`**，备份
-  `config.json.bak_before_zhanlu1_*`。管理页字段区有红色风险提示。
+`kind` 命名经历了两步：2026-12-16 先只对调对外 id/后缀，内部 `kind` 暂留
+`zhanlu`（Kilo）/`zhanlu1`（直连），因为 `routes.py` 的长任务心跳/打字机只认
+`kind == "zhanlu"`；2026-12-17 彻底统一，`kind` 同步改为 `zhanlu_kilo`（Kilo）/
+`zhanlu`（直连），并用顶层 `kind_schema = 2` + `_LEGACY_KIND` 做旧配置迁移
+（见下文「kind 命名彻底统一」）。对外后缀取自 `cid`，所以换 id 就能换后缀，
+不需要改核心路由。
+
+---
+
+**关键算法 1：本机凭据解密（`app/zhanlu_auth.py`）**
+
+基目录 `~/.local/share/zhanlu`，另读 `%LOCALAPPDATA%\Zhanlu\computer-id`。
+主密钥 `.zhanlu-auth.key` 必须是 **32 字节**，作为 AES-256-GCM key。
+统一解密函数 `_dec(iv, data, tag, aad)`：base64 解码 `iv`、`data`、`tag`，
+把 `data || tag` 作为 AESGCM 密文，AAD 按字段固定：
+
+- `sessionId`：`auth_zhanlu.json` → `accounts.ecloud.metadata.iv/tag` +
+  `accounts.ecloud.key`（密文），无 AAD。
+- `profile`：`metadata.profileCipher.{iv,data,tag}`，AAD = `zhanlu-profile-v2`；
+  解出的 `cloudSession` 可能是 JSON 字符串，要再 `json.loads`。
+  取 `refreshToken`、`cloudBaseUrl`、`gateways`。
+- `device`：`.zhanlu-device.json` 的 `{iv,data,tag}`，AAD = `zhanlu-device-v1`；
+  解出 EC P-256 JWK（`d/x/y` 均 base64url）。
+
+JWK 转密钥：把 `d/x/y` 解成整数，`(x,y)` 构造公钥，
+`EllipticCurvePrivateNumbers(d, pub.public_numbers())` 构造私钥；
+给 DPoP 头用的公钥 JWK 只含 `kty/crv/x/y`，**绝不带 `d`**。
+解密失败统一抛 `DirectAuthError("凭据解密失败…")`，绝不把密文或异常原文带进消息。
+
+---
+
+**关键算法 2：自签 DPoP proof**
+
+每段都是 `base64url(JSON) + "." + base64url(JSON) + "." + base64url(sig)`。
+
+- header：`{"alg":"ES256","typ":"dpop+jwt","jwk":<公钥JWK>}`。
+- payload：`htm` = 方法大写，`htu` = **实际请求 URL 一字不差**，`iat` = 秒级时间戳，
+  `jti` = `uuid4().hex`（每次全新，防 `PROOF_REPLAYED`）；
+  refresh 请求额外带 `zl_computer_id`；携带 access token 的请求额外带
+  `ath = base64url(SHA-256(accessToken))`。
+- 签名：`priv.sign(unsigned, ec.ECDSA(SHA256))` 默认给 **DER**；必须
+  `decode_dss_signature` 拆出 r、s，各补成 32 字节大端再拼成 **P1363 裸签名（64B）**。
+  直接把 DER 塞进去上游会 401 `INVALID_PROOF`——这是打通时最关键的一处。
+
+---
+
+**关键算法 3：refreshToken 换 accessToken 与轮换隔离**
+
+- `POST {cloudBaseUrl}/api/client-auth/refresh`，头带 `DPoP`（含 computer id）、
+  `X-Request-Id`，body 为 `{"refreshToken":…,"operationId":uuid4}`。
+- 响应给出 `accessToken`、`accessExpiresIn`/`accessExpiresAt`，**并轮换 refreshToken**
+  （旧 token 立即失效）。过期时间取 `now + max(60, accessExpiresIn)` 与
+  `accessExpiresAt/1000` 的较小值。
+- `access_token()` 在整个过程持 `RLock`：凭据只懒加载一次；缓存 token 距过期
+  **大于 90s** 才复用，否则提前刷新，避免边界 401。
+- 轮换结果原子写 `~/.local/share/zhanlu/.direct-token.json`
+  （临时文件 + `os.replace`，best-effort `chmod 0600`），含
+  `refreshToken/accessToken/accessExpiresAt/cloudBaseUrl/gateways`。
+  **不回写官方 `auth_zhanlu.json`**：官方客户端若还在线，会互踢同一个轮换 token。
+  代码保留 `writeback=True` 扩展位，但当前无调用方。
+- 模型请求头：`Authorization: DPoP <accessToken>` + `DPoP: <含 ath 的新 proof>` +
+  `X-ZL-Credential-ID: official`。网关取 `gateways` 中 official 的 `baseUrl`，
+  缺省 `https://ecloud.10086.cn/api/query/aigateway`。
+
+---
+
+**关键算法 4：直连适配器（`app/adapters/zhanlu.py`）**
+
+- `POST {gateway}/v1/chat/completions`，body 为标准 OpenAI 格式；
+  短模型名映射到 `moma/xxx`（如 `deepseek-v4.1-flash` → `moma/deepseek-v4.1-flash`），
+  同时移除路由层私有字段 `pool_channel`。
+- 流式：上游 SSE 按 4096 字节块原样 yield；非流式：解析 JSON 并读 `usage`。
+  没有 session、进度块、静默保活、abort、打字机——那些都是 agent 中间层的产物，
+  直连响应本身就是标准 OpenAI 流。
+- 错误分类：`HTTPError` 保留 status 与 body；401/403/429/5xx → `UPSTREAM_UNAVAILABLE`，
+  其他 4xx → `UPSTREAM_REJECTED`；网络异常也归 unavailable，但只带异常类型，
+  **headers/token 永不进异常文本**。
+- `opener` / `http_post` 可注入：鉴权与适配器两组测试全程不触网、不用真实 token。
+
+---
+
+**脚本/模块命名统一（2026-12-17）**
+
+通道标识与脚本名此前不一致：最早本地 Kilo CLI 桥接占着 `zhanlu` 这个名字，直连
+落地时先叫 `zhanlu1`。改名后按内部 `kind` 对齐：
+
+| 通道 | 适配器 | 鉴权/辅助 | 测试 |
+| --- | --- | --- | --- |
+| `zhanlu-kilo`（kind=`zhanlu_kilo`） | `app/adapters/zhanlu_kilo.py` | `app/zhanlu_kilo_sessions.py`、`app/zhanlu_kilo_progress.py` | `tests/test_zhanlu_kilo_*.py` |
+| `zhanlu`（kind=`zhanlu`） | `app/adapters/zhanlu.py` | `app/zhanlu_auth.py`、`scripts/probe_zhanlu_credentials.py` | `tests/test_zhanlu_adapter.py`、`tests/test_zhanlu_auth.py` |
+
+**kind 命名彻底统一（2026-12-17，二阶段）**
+
+对外 id/后缀 12-16 已对调，但内部 `kind` 仍是 Kilo=`zhanlu`、直连=`zhanlu1`，
+管理页/文档/测试里两个名字混用。按用户批准的方案把 `kind` 也统一：
+
+- 新 `kind`：Kilo CLI 桥接=`zhanlu_kilo`、上游直连=`zhanlu`；`routes.py` 的心跳/打字机
+  专属分支、`config_editor` 的 `CHANNEL_KINDS`/`PROTECTED_KINDS`/`KIND_LABEL`/
+  `_validate_channel`/`_DEFAULT_TIMEOUT`、`factory._ADAPTER_KINDS`、`model_probe._PROBES`、
+  `context_probe.measure_context`、`capability_probe`（Kilo 采信 `meta_for`）、
+  `admin_routes.admin_probe_models`、管理页 `admin.html` 的字段区/文案/默认超时同步改。
+- 旧配置兼容：`config_editor._LEGACY_KIND = {"zhanlu": "zhanlu_kilo", "zhanlu1": "zhanlu"}`，
+  `normalize_legacy_kinds(cfg)` 只在顶层 `kind_schema != 2` 时迁移并写 `kind_schema = 2`。
+  **不能靠推断幂等**：旧 `zhanlu`（Kilo）与新 `zhanlu`（直连）同名，所以必须用版本标记；
+  `validate_config` 输出必带 `kind_schema`（否则保存后再加载会把直连误迁成 Kilo）。
+- 启动迁移：`app.py::load_config` 做内存迁移并日志；`_migrate_config_file(CONFIG_PATH)`
+  在启动时把磁盘旧 `kind` 迁移写回（`save_config` 自带 `.bak` 备份），随后 `load_config_safe()`。
+  该项目根 `config.example.json` 已加 `"kind_schema": 2` 并写新 `kind`。
+- 保留不改的 `zhanlu` 字符串：`token_ledger.py` 旧账本迁移（历史 key）、
+  `zhanlu_kilo.py` 上游协议字段（`providerID=="zhanlu"` 等）、`/admin/api/zhanlu/sessions/...`
+  Kilo 专属路由名、DEVNOTES 历史记录。
+- `model_probe` 函数：`probe_zhanlu_kilo()` / `probe_zhanlu_direct()`。
+
+---
+
+**当前落地状态（2026-12-16 晚）**
+
+- 已完成启用、真实短对话实测与托盘自愈重启：`deepseek-v4.1-flash@zhanlu` 返回
+  HTTP 200、`X-Bridge-Source: zhanlu`、正文 `OK`、usage 36+14=50；
+  `/v1/models` 对外暴露 `deepseek-v4.1-flash@zhanlu`，不再有 `@zhanlu1`。
+- Token 账本归属随改名迁移：原 `zhanlu` 的 20,221,254 token → `zhanlu-kilo`，
+  原 `zhanlu1` 的 55 token → `zhanlu`（总量不变）；迁移后实测 50 token 入到新 `zhanlu`。
+- 管理页“检测模型”最初报 `未知通道类型 'zhanlu1'`：根因是 `model_probe._PROBES`
+  只登记了 `zhanlu`。已补 `probe_zhanlu_direct()`，从直连通道保存的模型映射生成清单
+  （不联网、不消耗 token），两个通道现在各返回 5 个模型且 `error=""`。
+- 新增输出速度统计：流式按「请求发出 → 末个有效输出增量」计时（短回复若全落一帧，
+  也能算进上游生成时间），非流式按整次请求；最近请求落 `output_tps`，管理页最近请求表
+  与资源池模型标签显示 `xx.x token/s`，非流式响应头带 `X-Output-Tps`。token 口径仍用
+  `usage.completion_tokens`，没有 usage 时沿用本地估算，不新增账本字段。
+- 工厂、`config_editor`、`PROTECTED_KINDS`、管理页字段区、示例配置均已登记直连通道，
+  并有红色风险提示。
+
+**令牌生命周期与排障要点**（从外部交接文档吸收，原文已删除）
+
+- accessToken 15 分钟；refreshToken 为滑动 30 天，每次 refresh 顺延 30 天。
+  连续 30 天无任何刷新才会过期，需回湛卢客户端重新登录；客户端点退出、改密码或
+  账号被强制下线也会立即失效，重新登录后本模块重新读取凭据即可接上。
+- 刷新失败 `SESSION_EXPIRED` / `INVALID_REFRESH_TOKEN` 基本都是 refreshToken 被
+  别处轮换：本模块不回写官方文件，因此不要同时跑官方客户端或其他直连脚本。
+- 上游错误对照：`401 INVALID_PROOF` = `htu` 与实际 URL 不一致或 `ath` 不是当前
+  accessToken 的 SHA-256；`401 PROOF_REPLAYED` = 复用了 `jti`，每次请求都要新
+  proof；模型返回 400 多为账号未开通该模型；提示「文本长度超出模型最大限制」为
+  上下文超限。响应里的 `request_id` / `trace_id` 可用于上游对账。
+- 凭据三件套（`auth_zhanlu.json`、`.zhanlu-auth.key`、`.zhanlu-device.json`）等同
+  同一账号会话，拷到另一台机器同样可用，但两处同时使用必然争用轮换的 refreshToken。
 
 **风险（已知并接受）**：① 自签 DPoP 模拟官方客户端可能违反服务条款、有封号风险；
-② 必须只启用 zhanlu1、停用 zhanlu 与官方客户端作冷备份，否则 refreshToken 互踢、
-全部掉线（用户已明确会这样做）。**本轮只落代码与配置，未启用、未触网、未实测真请求，
-未重启**——是否启用与实测由用户另行授权。
+② 必须只启用直连通道、停用 `zhanlu-kilo` 与官方客户端作冷备份，否则 refreshToken
+互踢、全部掉线。
 
-回归：`tests/test_zl_direct_auth.py` 22 项、`tests/test_zhanlu1_adapter.py` 18 项。
+回归：`tests/test_zhanlu_auth.py` 22 项、`tests/test_zhanlu_adapter.py` 18 项，
+以及后台会话、去重提示、打字机、配置编辑等相关脚本共 9 组，全部 0 FAIL。
 
 ---
 
@@ -1194,6 +1331,16 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
 - **落盘**：结果写入 `model_pool[i].context_probe`（含 source/method/detail/checked_at/cid），
   成功时同时写 `context_length`；`validate_config` 保留这两个字段，
   `aggregate_models` 让实测值优先于适配器内置表，虚拟模型报池中实测最小值。
+- **zhanlu 直连（2026-12-17 补）**：直连网关 `/v1/chat/completions` 对超大 max_tokens 只回
+  泛化 400（「请求参数错误」），不披露 context；带 query 的 `/v1/models?detail=1` 还会被
+  nginx 401。官方窗口在 `GET {gateway}/gateway/v1/model/info` 的
+  `data[].model_info.limit.{context,output}` 与 `modalities.input`（zl.exe 客户端也读它），
+  `ZhanluAdapter.provider_meta()` 按 modelID 缓存并降级返回 `{}`；`measure_context`
+  走 `kind == "zhanlu"` 分支调 `meta_for`，method/source=provider-meta（前端「官方 N」）。
+  实测值：deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 / glm-5.3-flash 均
+  context=1048576（glm 的 output=131072，其余 65536），qwen3.6-35b-a3b=262144。
+  注意 max_tokens 的接受边界（deepseek 393216、glm 131072、qwen 65536）只是输出上限，
+  不随 prompt 长度变化，不能当上下文窗口。
 
 ### 3.13 安静时段与统计重置（2026-12-03 新增）
 
@@ -1391,22 +1538,22 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   （12-14 曾累积 18 个占 10.5GB）。根治：适配器给子进程建带
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object，服务进程结束（含被强杀、
   崩溃）OS 自动回收；托盘 `stop()` 再用 `_child_pids()` 按父 PID 兜底清理，防
-  Job Object 因嵌套 job 限制分配失败。回归测试 `tests/test_zl_reap.py`。
+  Job Object 因嵌套 job 限制分配失败。回归测试 `tests/test_zhanlu_kilo_reap.py`。
   2026-12-14 16:21 又发现**运行期泄漏**：401/403 与 `URLError` 分支只把
   `_proc/_port/_auth` 置空、没有终止旧进程，Job Object 只兜底服务退出，所以
   服务不重启就一直累积（实测 15:48/15:53/16:12 遗留 3 个）。新增
   `_discard_server()`：先 `terminate()` + `wait(3)` + 必要时 `kill()` 真回收，
-  再清空引用；两个失败分支统一改走它。`tests/test_zl_reap.py` 增加静态与
+  再清空引用；两个失败分支统一改走它。`tests/test_zhanlu_kilo_reap.py` 增加静态与
   FakeProc 运行时断言。注意此改动是 Python 代码，**需重启服务才生效**。
   2026-12-15 17:10 又发现**热重载换池泄漏**（第三条路径）：`apply_config()`
-  整池重建，每次 `build_adapters()` 新建 `ZhanluAdapter`；旧实例被
+  整池重建，每次 `build_adapters()` 新建 `ZhanluKiloAdapter`；旧实例被
   `atexit.register(self._cleanup)` 强引用钉住，`__del__` 永不触发，`_cleanup`
   只在进程退出时跑，旧实例名下懒启动的 `zl.exe` 因此活到服务重启（一次服务期
   9 次热重载累积 6~7 个）。Job Object 的前提就是「进程结束才回收」，而热重载
   不结束进程。修法：适配器加 `close()` = `_cleanup()` + `atexit.unregister`；
   `_cleanup()` 末尾清空 `_proc/_port/_password/_auth` 保证幂等；`apply_config()`
   在 `POOL.carry_over(old_pool)` 之后对旧池 adapters 逐个 `close()`。
-  `tests/test_zl_reap.py` 加静态、FakeProc 与弱引用回收断言（23 PASS）。
+  `tests/test_zhanlu_kilo_reap.py` 加静态、FakeProc 与弱引用回收断言（23 PASS）。
 - **瞬态超时不熔断**：2026-12-14 曾因 Trae 发「继续」把完整历史回放给池，命中
   `deepseek-latest-flash` 后 Kilo `/session/{id}/message` 卡死，适配器旧
   `timeout=600s` 干等 10 分钟后超时并触发通道熔断，冷却 300s 连累后续所有请求；
@@ -1433,7 +1580,7 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   `[请求说明]` 前缀（明确上下文已在消息内、不要找历史会话），Kilo 随即 2-7 秒
   正常返回并提示"无可延续内容"。正则 `_FOLLOWUP_RE` 只匹配续接空指令，带具体
   宾语的正常请求不误伤；标志在合并前记录，避免 system 拼接后匹配不到。回归
-  `tests/test_zhanlu_followup.py`（27 项，含误伤检查 + system 合并场景）。
+  `tests/test_zhanlu_kilo_followup.py`（27 项，含误伤检查 + system 合并场景）。
   注意：加前缀后模型会答"没有上文内容"——Trae 只发"继续"两字不带历史，池无法
   凭空恢复上文，这是合理降级（不再报错卡死），要真正续接需 Trae 侧带完整历史。
 - **Trae「重试」卡 90s 的真凶 = 残缺的超长历史结构（非续接词、非 build agent）**：
@@ -1479,8 +1626,8 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   `zl run --auto` 7.7s 成功；serve + `ZL_PERMISSION='{"edit":"allow"}'` 3.6~7s 成功落盘。
   修复：`_start_server()` 删掉 `--settings`，改为注入环境变量
   `ZL_PERMISSION='{"edit":"allow","bash":"allow","*":"allow"}'`（常量
-  `AUTO_APPROVE_PERMISSION`）。回归测试 `tests/test_zhanlu_write_permission.py` +
-  `test_zl_reap.py` 静态检查。局限不变：Kilo 在自己环境执行工具，Trae 只拿最终文本；
+  `AUTO_APPROVE_PERMISSION`）。回归测试 `tests/test_zhanlu_kilo_write_permission.py` +
+  `test_zhanlu_kilo_reap.py` 静态检查。局限不变：Kilo 在自己环境执行工具，Trae 只拿最终文本；
   全部批准（含写文件/执行命令）有破坏性操作风险。
 - **长任务 4028 = Trae 客户端读超时先断，中转 timeout=600 根本没用上；加 SSE 心跳
   保活（仅 zhanlu）**：2026-12-14 19:07 Zap 重试 180 条历史请求，Kilo 侧
@@ -1497,7 +1644,7 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   **局限**：流一旦 begin 无法再降级换通道，chat 失败在流内发 error 帧 + [DONE]；
   chat_task 在 finally 里 cancel 防泄漏（Kilo 侧可能仍继续跑，属既有"断开≠停止"）。
   若 Trae 是墙钟总时长超时（非读超时）则心跳无效，需实测确认。回归测试
-  `tests/test_zhanlu_heartbeat.py` 16 项（静态 6 + 异步集成 10）。
+  `tests/test_zhanlu_kilo_heartbeat.py` 16 项（静态 6 + 异步集成 10）。
   **实测生效**：19:31 一条 Trae `auto-router`→zhanlu 长任务 latency=110.26s（超过
   90s 门槛）仍 `ok:true`、token 正常入账；chain_fail_trace 停在重启前、无新增。
 - **zhanlu 思考过程（reasoning_content）映射：POST 只回最后一条 message，必须走 GET 拿
@@ -1510,18 +1657,18 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   一条 message**（多轮 agent 任务中间每轮的 reasoning 都不在），而
   `GET /session/{sid}/message` 返回完整消息 list（user + 每个 assistant 轮的
   reasoning/tool/text）——实测同一会话 POST 只有 `text(4)`，GET 有 2 段 reasoning。
-  修复 `app/adapters/zhanlu.py`：`_extract_reasoning()` 兼容 dict/list；新增
+  修复 `app/adapters/zhanlu_kilo.py`：`_extract_reasoning()` 兼容 dict/list；新增
   `_fetch_reasoning()` 走 GET 汇总全部轮次 reasoning，失败优雅降级为空；`_sse_chunks()`
   先把 reasoning 切成 `delta.reasoning_content` 分片再发正文（字段格式与 web/official
   通道一致，Trae/Cherry 认这个）；非流式 message 也带 reasoning_content。正文与
   token 口径不变（step-finish 的 reasoning token 不并入 completion）。
-  回归 `tests/test_zhanlu_reasoning.py` 21 项（多轮汇总/GET降级/stream顺序/token口径）。
+  回归 `tests/test_zhanlu_kilo_reasoning.py` 21 项（多轮汇总/GET降级/stream顺序/token口径）。
 - **长任务实时进度还原（思考+执行）：轮询 zhanlu.db**：2026-12-14。心跳解决了
   4028 但任务期间 Trae 全程静默（Kilo 一次性返回，无中间字节）。实测 zl.exe 会话库
   `~/.local/share/zhanlu/zhanlu.db` part 表**边执行边写**：reasoning 每 1~3s 一条，
   tool 每轮 step-start→reasoning→tool→step-finish。WAL 模式只读查询不阻塞写入，
   按 session_id 精确隔离（HTTP sid 与 part.session_id 同一格式，已验证），100 次增量
-  查询平均 0.21ms。新增 `app/zhanlu_progress.py::ZhanluProgress`：只读(query_only)按 sid
+  查询平均 0.21ms。新增 `app/zhanlu_kilo_progress.py::ZhanluKiloProgress`：只读(query_only)按 sid
   增量读 part，双游标 `time_created`+`time_updated`（tool 是单行更新，status 从
   running→completed 就地改、time_updated 变大，只看 created 会漏完成态），callID+status
   去重；reasoning 原文、tool 的 running/completed/error 转成 `[执行]/[完成]/[失败]` 文本
@@ -1530,14 +1677,14 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   `_zhanlu_stream_with_heartbeat()` 每轮心跳前 poll 新进度转 `delta.reasoning_content`
   帧推送，任务完成后最终 poll 补齐；若实时推过 reasoning 则跳过结果里重复的 reasoning
   帧（仍收集统计）。失败全程优雅降级为空、绝不影响主链路，finally 关闭只读连接。
-  仅 zhanlu+stream 生效，其他通道不动。回归 `tests/test_zhanlu_progress.py` 12 项 +
+  仅 zhanlu+stream 生效，其他通道不动。回归 `tests/test_zhanlu_kilo_progress.py` 12 项 +
   heartbeat 16 项。注意：这些进度文本走 reasoning_content 通道，会计入对话历史（与
   Trae 思考框渲染口径一致），但 token 统计口径不变（仍取 step-finish 的 input/output）。
   **去重 bug**：首版在转发结果 chunk 时 `yield chunk` 写在循环外、跳过只作用于内层解析，
   导致实时进度推过 reasoning 后结果里的 24 字分片仍重复出现（实测 rc[4][5] 重复 rc[2]）。
   抽成纯函数 `_zhanlu_filter_chunks(result, drop_reasoning, ...)` 逐帧重组：drop 时剔除
   reasoning 帧、保留 content/usage/[DONE]/注释帧，半帧留 buf 跨 chunk 拼接，统计照常累计。
-  回归 `tests/test_zhanlu_filter.py` 12 项。实测（20:21 重启后）多轮工具任务 reasoning
+  回归 `tests/test_zhanlu_kilo_filter.py` 12 项。实测（20:21 重启后）多轮工具任务 reasoning
   帧 5 条全为实时进度、无重复分片，正文完整、DONE 正常。
 - **Trae 思考始终只显示一行的真因 = 帧 id 不一致（2026-12-14）**：内容侧全试过
   （清 ANSI、`\r`→`\n`、恢复换行、双换行、切 24 字小片、伪装推理模型名
@@ -1546,29 +1693,29 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   思考块，id 不同即被当成不同消息互相覆盖 → 永远只看到最后一片。
   **修复**：`_zhanlu_stream_with_heartbeat()` 入口生成一次 `stream_id`，进度帧复用它，
   `_zhanlu_filter_chunks(..., stream_id=...)` 把结果帧 id 也统一改写——整条流一个 id。
-  仅 zhanlu 流式路径，其他通道不动。回归 `test_zhanlu_filter.py` F7 4 项（24 PASS），
+  仅 zhanlu 流式路径，其他通道不动。回归 `test_zhanlu_kilo_filter.py` F7 4 项（24 PASS），
   全量 33 脚本通过。实测（21:25 重启后）72 帧唯一 id=1，但 Trae 仍压成一行 →
   确认是 Trae 对 `auto-router`（非推理模型）把 reasoning_content 固定渲染成单行状态提示。
 - **进度追加 content 通道 + 回传剥离（2026-12-14）**：Trae 把 reasoning_content 压成
   一行，正文区才按 Markdown 多行渲染。故进度**同时发两路**：reasoning_content（保留原样）
   + `delta.content`（多行显示，`ZHANLU_PROGRESS_AS_CONTENT` 开关，False 即回退）。
   content 进度用 `<!--zl-progress-->...<!--/zl-progress-->` 包裹；**关键**：Trae 会把
-  进度当助手正文回传历史，`ZhanluAdapter._messages_to_parts()` 对 assistant 先
+  进度当助手正文回传历史，`ZhanluKiloAdapter._messages_to_parts()` 对 assistant 先
   `_strip_progress()` 剥离标记段——否则上万字进度挤掉真实指令（历史仅留 16 轮）、
   让 Kilo 误以为上轮输出一堆执行日志，污染后续推理（很可能就是"模型循环"诱因）。
   证据：`zhanlu_diag` lens 显示真实 assistant 正文仅 184~476 字，而进度可达上万字。
-  仅 zhanlu 流式路径，其他通道不动。回归 `test_zhanlu_adapter.py` 32 项 +
-  `test_zhanlu_progress_slice.py` 15 项；全量 33 脚本通过。
+  仅 zhanlu 流式路径，其他通道不动。回归 `test_zhanlu_kilo_adapter.py` 32 项 +
+  `test_zhanlu_kilo_progress_slice.py` 15 项；全量 33 脚本通过。
 - **进度渲染格式混乱修复（2026-12-14）**：用户反馈正文区"代码和文字混在一起"。
   根因两条：① tool output 是 grep 原始行（`- **粗体**`、`` ` ``、`>`），被当 Markdown
   正文渲染；② Windows 命令输出是 GBK，按 latin-1 解成 `²»ÊÇ` 乱码。
-  **修法**（仅 `zhanlu_progress.py`）：`_tool_text` 把 command/output/err 包进
+  **修法**（仅 `zhanlu_kilo_progress.py`）：`_tool_text` 把 command/output/err 包进
   ` ```text ` 代码块（与说明文字视觉分离、不被 Markdown 解析）；`_clip` 加
   `_fix_mojibake()`（逐行：无真 CJK 且 >=3 个 latin-1 字符 → latin-1→gbk，含真中文
   跳过防误伤）+ 去 PowerShell `#< CLIXML…</Objs>` 噪声；`routes._slice_progress`
   保护代码块：块内保持单换行（否则 `\n\n` 在代码块里变空行），块外仍硬换行。
-  不打码（IP/路径/命令原文保留），只清编码与包裹。回归 `test_zhanlu_progress.py`
-  22 项（P11 乱码/代码块/CLIXML）+ `test_zhanlu_progress_slice.py` 19 项；全量 33 通过。
+  不打码（IP/路径/命令原文保留），只清编码与包裹。回归 `test_zhanlu_kilo_progress.py`
+  22 项（P11 乱码/代码块/CLIXML）+ `test_zhanlu_kilo_progress_slice.py` 19 项；全量 33 通过。
 - **进度正文去切片、整段一帧（2026-12-14）**：用户确认正文多行显示已正常后，
   问"都当正文了还需要 24 字切割吗"。结论：切片本来是给 `reasoning_content` 用的
   （连续小 delta 才被 Trae 渲染成可展开多行思考块，单个大 delta 压成一行），
@@ -1577,7 +1724,7 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   → `_format_progress`，只保留换行规范化（块外单换行→`\n\n` 硬换行、```text 块内
   保持单换行），返回整段字符串；`_emit_progress` 里 content 直接一帧发完
   （首尾防污染标记仍各发一次）。reasoning 双路、心跳、Kilo 上下文剥离均不变。
-  回归 `test_zhanlu_progress_slice.py` 改为 20 项（F1 整段不切片/F7 双路与标记/
+  回归 `test_zhanlu_kilo_progress_slice.py` 改为 20 项（F1 整段不切片/F7 双路与标记/
   F8 代码块保护）；全量 33 脚本通过。未重启（等方便时加载）。
 - **进度正文格式混乱根因修复：标记帧加换行隔离（2026-12-14）**：用户实测正文区
   "代码和文字混在一起"、标记裸露、段落黏行（"…让我并行执行。 [执行] bash…"）。
@@ -1590,32 +1737,32 @@ agent 中间层，直接用本机登录凭据调上游 `aigateway` 的标准 Ope
   `PROGRESS_FRAME_SUFFIX="\n\n<!--/zl-progress-->\n"`，`_emit_progress` 改发这两个
   常量包裹正文，围栏与 HTML 注释各自独占行。验证：真实会话拼接后闭合围栏黏行 0、
   标记裸露 0。reasoning 通道、防污染标记常量、剥离逻辑不变。回归
-  `test_zhanlu_progress_slice.py` 增至 25 项（F9 围栏独占行/标记独占行/段落分隔）；
+  `test_zhanlu_kilo_progress_slice.py` 增至 25 项（F9 围栏独占行/标记独占行/段落分隔）；
   全量 33 脚本通过。未重启（等方便时加载）。
 - **嵌套代码块围栏修复（2026-12-14）**：用户反馈"开头不错、后又出问题"，贴出的
   22:40 段实为 22:39 重启前的旧流（该段进程列表只有 60172、无 66736，证据确凿）；
   用新代码对当前 session 复现，标记黏行 0、` ```text ` 围栏黏行 0，代码层面干净。
-  但复现中发现真实缺陷：`zhanlu_progress.block()` 固定用 3 反引号包工具输出，
+  但复现中发现真实缺陷：`ZhanluKiloProgress._tool_text()` 固定用 3 反引号包工具输出，
   而输出内容常自带 ` ```mermaid ... ``` `（如读取 progress.md 的拓扑图），
   内层短围栏把外层提前闭合，`_format_progress` 于是把 mermaid 块内单换行改成
   ` \n\n `，破坏图语法。**修法**：① `block()` 围栏长度自适应——取 `max(3, 内容中
   最长反引号串+1)`，保证外层比内层长；② `_format_progress` 正则改用
   `^(`{3,})...^\2` 行首锚点+反向引用，只按同长度成对围栏切块，块内原样、块外
   硬换行，也避免误判 reasoning 行间反引号。端到端验证：真实 session 的 mermaid
-  块内双换行 0、标记黏行 0。回归 `test_zhanlu_progress_slice.py` 30 项
-  （F10 嵌套围栏）+ `test_zhanlu_progress.py` 22 项；全量 33 脚本通过。未重启。
+  块内双换行 0、标记黏行 0。回归 `test_zhanlu_kilo_progress_slice.py` 30 项
+  （F10 嵌套围栏）+ `test_zhanlu_kilo_progress.py` 22 项；全量 33 脚本通过。未重启。
 - **客户端断开自动 abort（2026-12-14）**：调研 zl.exe（Nuitka 打包）内嵌 SDK，
   确认暴露 `POST /session/{id}/abort`（Kilo/opencode 标准端点，另有
   `/session/{sessionID}/abort`）。此前 Trae 强制终止对话后，`gen()` 的 finally 只
   做 `chat_task.cancel()`——那仅取消 asyncio 包装，线程池里的 `adapter.chat` 仍在
   等 zl.exe，Kilo 已下发的命令继续跑；重试新建 session → 新旧命令并行。
-  **修法**：① `ZhanluAdapter.abort_session(sid)` 复用当前 serve 的 base/auth，
+  **修法**：① `ZhanluKiloAdapter.abort_session(sid)` 复用当前 serve 的 base/auth，
   独立 5s 短超时（主链路 600s，不能在 finally 同步阻塞事件循环），异常全吞、
   不 discard serve；② `_zhanlu_stream_with_heartbeat` 的 `_on_session` 把 sid
   存入 `session_id[0]`，finally 里当 `chat_task` 未完成（客户端提前断开）时先
   cancel 再 `adapter.abort_session(sid)`，正常完成不 abort。用 `hasattr` 防御
   兼容性。实测（独立 session）三个活动会话 abort 均返回 200/true。新增
-  `test_zhanlu_abort.py` 15 项（A 端点/空 sid/异常吞掉、R 断开调 abort/完成不调/
+  `test_zhanlu_kilo_abort.py` 15 项（A 端点/空 sid/异常吞掉、R 断开调 abort/完成不调/
   静态位置）；全量 34 脚本通过。未重启。
 - **explorer 自愈**：托盘图标是注册到 explorer 进程的通知（`Shell_NotifyIcon`），
   explorer 一旦重启（崩溃/手动重启/装驱动），图标会消失但托盘进程仍活着——

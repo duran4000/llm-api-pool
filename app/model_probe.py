@@ -6,8 +6,8 @@
 - official：GET {base_url}/models（OpenAI 标准），失败给出明确原因
 - mobilework：读端口文件 -> 试探本地代理 /v1/models -> 失败回退配置里的 model_table
 - web：DeepSeek 网页无模型发现接口，返回内置清单并注明来源
-- zhanlu：经 zl CLI 内部鉴权，无裸 /models 接口，返回内置清单并注明来源
-- zhanlu1：直连通道用已保存的模型映射，无对外 /models 接口，返回配置清单并注明来源
+- zhanlu_kilo（本地 Kilo CLI 桥接）：经 zl CLI 内部鉴权，无裸 /models 接口，返回内置清单并注明来源
+- zhanlu（直连）：用已保存的模型映射，无对外 /models 接口，返回配置清单并注明来源
 
 返回统一结构：
     {"ok": bool, "cid": str, "kind": str, "models": [...], "note": str, "error": str}
@@ -149,15 +149,15 @@ def probe_web(ch):
     return out, "来源：内置清单（DeepSeek 网页端无模型发现接口）", ""
 
 
-def probe_zhanlu(ch):
+def probe_zhanlu_kilo(ch):
     """Zhanlu 经 zl CLI 内部鉴权，无裸 /models 端点；返回内置清单。
 
-    模型表与 ZhanluAdapter.DEFAULT_MODELS 保持一致（通道可用 model_table 覆盖）。
+    模型表与 ZhanluKiloAdapter.DEFAULT_MODELS 保持一致（通道可用 model_table 覆盖）。
     不联网、不消耗 token，清单核对不该把「未知通道类型」计成一次失败探测，
     否则会把模型可用率的分母灌水拉低（health_ok/health_total）。
     """
     try:
-        from adapters.zhanlu import DEFAULT_MODELS
+        from adapters.zhanlu_kilo import DEFAULT_MODELS
     except Exception:
         DEFAULT_MODELS = {
             "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",
@@ -179,14 +179,14 @@ def probe_zhanlu(ch):
     return out, "来源：Zhanlu 内置清单（zl CLI 无 /models 接口）", ""
 
 
-def probe_zhanlu1(ch):
+def probe_zhanlu_direct(ch):
     """直连通道：无对外 /models 接口，读配置里的模型映射（不触网、不消耗 token）。
 
     清单核对不该把「未知通道类型」计成一次失败探测。窗口值由适配器内置表
     提供，管理页再以实测/官方元数据覆盖，这里不写死上下文长度。
     """
     try:
-        from adapters.zhanlu1 import DEFAULT_MODELS
+        from adapters.zhanlu import DEFAULT_MODELS
     except Exception:
         DEFAULT_MODELS = {
             "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",
@@ -198,7 +198,7 @@ def probe_zhanlu1(ch):
     table = dict(DEFAULT_MODELS)
     table.update(ch.get("models") or {})
     out = [
-        _entry(short, owned_by="zhanlu1", source="config",
+        _entry(short, owned_by="zhanlu", source="config",
                context_length=0, desc="Zhanlu 直连（" + mid + "）")
         for short, mid in table.items()
     ]
@@ -209,8 +209,8 @@ _PROBES = {
     "official": probe_official,
     "mobilework": probe_mobilework,
     "web": probe_web,
-    "zhanlu": probe_zhanlu,
-    "zhanlu1": probe_zhanlu1,
+    "zhanlu_kilo": probe_zhanlu_kilo,
+    "zhanlu": probe_zhanlu_direct,
 }
 
 

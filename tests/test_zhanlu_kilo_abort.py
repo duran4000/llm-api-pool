@@ -15,7 +15,7 @@ Kilo 的 POST /session/{id}/abort 真正中断 agent 循环。
   R2 routes 在正常完成后不调 abort_session
   R3 其他通道（非 zhanlu）不引入 abort
 
-运行：C:/Python314/python.exe tests/test_zhanlu_abort.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_abort.py
 """
 import asyncio
 import json
@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
 sys.path.insert(0, str(ROOT / "app" / "adapters"))
 
-from zhanlu import ZhanluAdapter  # noqa: E402
+from zhanlu_kilo import ZhanluKiloAdapter  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -45,7 +45,7 @@ def check(name, cond, detail=""):
 
 
 def _mk_adapter():
-    return ZhanluAdapter.from_config("zl", {
+    return ZhanluKiloAdapter.from_config("zl", {
         "name": "Zhanlu abort test", "zl_path": "/nonexistent/zl.exe"})
 
 
@@ -108,7 +108,7 @@ class _FakePool:
 
 
 class _FakeAdapter:
-    kind = "zhanlu"
+    kind = "zhanlu_kilo"
 
     def __init__(self, delay, sid="ses_live_123", chunks=None):
         self.cid = "zhanlu"

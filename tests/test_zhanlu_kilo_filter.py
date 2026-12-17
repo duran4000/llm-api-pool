@@ -10,7 +10,7 @@ _zhanlu_filter_chunks 回归测试（去重 + 帧完整性）：
 背景：2026-12-14 实测发现心跳实时进度已推 reasoning 后，结果里的 reasoning 分片
 仍重复出现——根因是 yield chunk 在循环外、跳过只作用于内层解析。抽成纯函数并固化。
 
-运行：C:/Python314/python.exe tests/test_zhanlu_filter.py
+运行：C:/Python314/python.exe tests/test_zhanlu_kilo_filter.py
 """
 import json
 import os

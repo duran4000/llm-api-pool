@@ -76,11 +76,11 @@ def _clip(text, limit=MAX_TEXT):
     return s if len(s) <= limit else s[:limit] + "…(截断)"
 
 
-class ZhanluProgress:
+class ZhanluKiloProgress:
     """按 session 增量读取 part，输出可读进度文本。
 
     用法：
-        p = ZhanluProgress(sid)
+        p = ZhanluKiloProgress(sid)
         for text in p.poll():      # 每次返回自上次以来的新事件文本
             yield reasoning_frame(text)
     """

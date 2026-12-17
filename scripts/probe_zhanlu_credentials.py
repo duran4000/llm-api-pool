@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""只读探测湛卢凭据文件结构是否可按 HANDOFF.md 所述解开。
+"""只读探测湛卢直连凭据文件结构（auth_zhanlu.json / .zhanlu-auth.key / .zhanlu-device.json）。
 仅输出字段名/URL/长度等脱敏信息，绝不打印 token 或私钥明文。"""
 import json
 import os

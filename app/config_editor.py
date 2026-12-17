@@ -16,14 +16,16 @@ import shutil
 import tempfile
 from pathlib import Path
 
-CHANNEL_KINDS = ("web", "official", "mobilework", "zhanlu", "zhanlu1")
+CHANNEL_KINDS = ("web", "official", "mobilework", "zhanlu_kilo", "zhanlu")
 # 内置通道：允许改名（id / name），但不允许删除或更换类型。
 # 按 kind 判定而非固定 id，改名后保护依然生效。
 # 2026-12-15 加入 zhanlu：与 mobilework 同属本地 CLI 内置接入，删掉后
 # 管理页无法重建（zl_path/agent/variant 等专属字段没有新增通道入口）。
-PROTECTED_KINDS = ("web", "mobilework", "zhanlu", "zhanlu1")
+PROTECTED_KINDS = ("web", "mobilework", "zhanlu_kilo", "zhanlu")
 KIND_LABEL = {"web": "DeepSeek 网页桥接", "official": "官方 API",
-              "mobilework": "MobileWork 本地代理", "zhanlu": "Zhanlu 本地 CLI"}
+              "mobilework": "MobileWork 本地代理",
+              "zhanlu_kilo": "Zhanlu 本地 Kilo CLI 桥接",
+              "zhanlu": "Zhanlu 上游直连"}
 # 资源池模型能力。text 是所有 chat 模型的基础能力，其余靠实测或显式配置。
 MODEL_CAPABILITIES = ("text", "image", "audio", "video")
 
@@ -40,7 +42,39 @@ from quiet_gate import normalize_config as normalize_quiet  # noqa: E402
 _MASK_CHAR = "…"
 
 # 每类通道的默认超时（秒）
-_DEFAULT_TIMEOUT = {"web": 180.0, "official": 120.0, "mobilework": 600.0, "zhanlu": 90.0, "zhanlu1": 120.0}
+_DEFAULT_TIMEOUT = {"web": 180.0, "official": 120.0, "mobilework": 600.0,
+                    "zhanlu_kilo": 90.0, "zhanlu": 120.0}
+
+# 2026-12-17 kind 彻底统一：旧 kind -> 新 kind。
+# 旧配置里 Kilo 桥接叫 `zhanlu`、直连叫 `zhanlu1`；现在分别是 `zhanlu_kilo` / `zhanlu`。
+# 因为新旧命名在 `zhanlu` 上撞名，迁移用顶层 kind_schema 版本标记判定是否已迁移过，
+# 不靠推断，避免把新配置的直连（kind=zhanlu）二次误迁成 zhanlu_kilo。
+_LEGACY_KIND = {"zhanlu": "zhanlu_kilo", "zhanlu1": "zhanlu"}
+KIND_SCHEMA = 2
+
+
+def normalize_legacy_kinds(cfg):
+    """把旧配置的 kind 迁移到新命名；返回 (cfg, changed)。
+
+    只就地改 channels[i].kind，其它字段一律保留。幂等：kind_schema>=2 的配置直接跳过。
+    没有旧 kind 时零开销。
+    """
+    if not isinstance(cfg, dict):
+        return cfg, False
+    if cfg.get("kind_schema") == KIND_SCHEMA:
+        return cfg, False
+    changed = False
+    for ch in (cfg.get("channels") or []):
+        if not isinstance(ch, dict):
+            continue
+        k = str(ch.get("kind") or "").strip().lower()
+        nk = _LEGACY_KIND.get(k)
+        if nk and nk != k:
+            ch["kind"] = nk
+            changed = True
+    if changed:
+        cfg["kind_schema"] = KIND_SCHEMA
+    return cfg, changed
 
 
 def _coerce_int(value, default, name, errors, minimum=None):
@@ -185,7 +219,7 @@ def _validate_channel(ch, errors, warnings, old_cfg=None):
     elif kind == "mobilework":
         if not ch.get("port_file"):
             item["port_file"] = "~/.mobilework/model-proxy-port"
-    elif kind == "zhanlu":
+    elif kind == "zhanlu_kilo":
         if not ch.get("zl_path"):
             item["zl_path"] = ""
         # 旧版「模型名前缀」字段已废弃，保存时顺手清掉残留，避免死灰复燃。
@@ -209,18 +243,18 @@ def _validate_channel(ch, errors, warnings, old_cfg=None):
         item["progress_as_content"] = _coerce_bool(
             ch.get("progress_as_content", False), default=False)
         # 打字机速率（字/秒，0 关闭）：只改本地 SSE 分帧节奏，不改内容/token。
-        # 与 ZhanluAdapter.DEFAULT_TYPEWRITER_CPS 一致。
+        # 与 ZhanluKiloAdapter.DEFAULT_TYPEWRITER_CPS 一致。
         item["typewriter_cps"] = _coerce_float(
             ch.get("typewriter_cps"), 45.0,
             "%s.typewriter_cps" % name, errors, minimum=0)
-    elif kind == "zhanlu1":
+    elif kind == "zhanlu":
         # 直连通道：用本机已登录凭据自签 DPoP 直连 aigateway，标准 OpenAI 响应。
         # 网关地址留空用默认；模型表沿用已保存配置，不在此处改。
         if ch.get("gateway"):
             item["gateway"] = str(ch.get("gateway")).strip().rstrip("/")
         warnings.append(
             "%s：直连通道会自签 DPoP 模拟官方客户端，可能违反服务条款；"
-            "请仅作为主用，勿与 zhanlu 通道/官方客户端并发（refreshToken 会互踢）。" % name)
+            "请仅作为主用，勿与 zhanlu-kilo 通道/官方客户端并发（refreshToken 会互踢）。" % name)
     return item
 
 
@@ -512,13 +546,18 @@ def _validate_admin_auth(raw, old=None):
 def validate_config(raw, old_cfg=None) -> tuple:
     """校验并规范化配置。返回 (config, errors, warnings)。errors 非空则拒绝保存。
 
-    old_cfg 传入时启用内置通道保护：web / mobilework / zhanlu 可改名，不可删除或改类型。
+    old_cfg 传入时启用内置通道保护：web / mobilework / zhanlu_kilo / zhanlu 可改名，
+    不可删除或改类型。
     """
     errors, warnings = [], []
     if not isinstance(raw, dict):
         return {}, ["配置必须是 JSON 对象"], []
 
     out = {}
+
+    # kind 命名版本标记：写回时必须保留，否则下次加载会把新 kind 当旧配置再迁一次
+    # （新直连 kind=zhanlu 会被误迁成 zhanlu_kilo）。
+    out["kind_schema"] = KIND_SCHEMA
 
     # host / port / require_key / keys / public_prefixes
     out["host"] = str(raw.get("host") or "127.0.0.1")
@@ -647,7 +686,7 @@ def merge_secrets(new_cfg, old_cfg) -> dict:
     if new_keys and all(_is_empty_or_masked(k) for k in new_keys) and old_keys:
         new_cfg["keys"] = list(old_keys)
     old_by_id = {c.get("id"): c for c in (old_cfg.get("channels") or [])}
-    # 内置通道改名后按 kind 兜底：web / mobilework / zhanlu 的密钥不因改名而丢失
+    # 内置通道改名后按 kind 兜底：web / mobilework / zhanlu_kilo / zhanlu 的密钥不因改名而丢失
     claimed = set()
     for ch in new_cfg.get("channels", []):
         cid = ch.get("id")
