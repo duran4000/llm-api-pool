@@ -121,7 +121,12 @@ def main():
     cap_cfg = {"admin_auth": {"username": "admin", "password": "admin"},
                "model_pool": [{"id": "m", "providers": ["w"], "enabled": True,
                                "capabilities": ["text", "image"],
-                               "image_data_uri": True}]}
+                               "image_data_uri": True}],
+               "auto_router": {"enabled": True, "id": "auto-router",
+                               "candidates": [{"model": "m", "providers": ["w"]}]},
+               "auto_pools": [{"enabled": True, "id": "coding-plan",
+                               "candidates": [{"model": "m2", "providers": ["w"],
+                                               "capabilities": ["text", "image"]}]}]}
     cc = make_client(cap_cfg)
     cc.post("/admin/api/login", json={"username": "admin", "password": "admin"})
     rows = cc.get("/admin/api/overview").json().get("model_pool") or []
@@ -130,6 +135,19 @@ def main():
           and cap_row.get("capabilities") == ["text", "image"], rows)
     check("总览保留 image_data_uri", bool(cap_row)
           and cap_row.get("image_data_uri") is True, rows)
+
+    views = cc.get("/admin/api/overview").json().get("pool_views") or []
+    check("总览资源池分组不重复（内置池即 auto-router）",
+          [v.get("id") for v in views] == ["auto-router", "coding-plan"],
+          [v.get("id") for v in views])
+    builtin_view = views[0] if views else {}
+    check("内置池标为 auto-router",
+          builtin_view.get("builtin") is True
+          and builtin_view.get("label") == "auto-router", builtin_view)
+    custom = next((v for v in views if v.get("id") == "coding-plan"), None)
+    check("自定义池候选模型在总览可见",
+          bool(custom) and [r.get("id") for r in custom.get("rows", [])] == ["m2"]
+          and custom["rows"][0].get("capabilities") == ["text", "image"], custom)
 
     print("== A3c 最近请求重启续存 ==")
     with tempfile.TemporaryDirectory() as td:

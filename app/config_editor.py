@@ -36,6 +36,7 @@ from auto_router import (DEFAULT_AFFINITY_WINDOW, DEFAULT_ID,  # noqa: E402
 from health_monitor import DEFAULT_CONFIG as HEALTH_DEFAULT  # noqa: E402
 from model_health import DEFAULT_CONFIG as MODEL_HEALTH_DEFAULT  # noqa: E402
 from dynamic_rank import normalize_config as normalize_dynamic_sort  # noqa: E402
+from dynamic_rank import normalize_preferred  # noqa: E402
 from quiet_gate import DEFAULT_CONFIG as QUIET_DEFAULT  # noqa: E402
 from quiet_gate import normalize_config as normalize_quiet  # noqa: E402
 
@@ -356,6 +357,85 @@ def _validate_model_pool(raw_mp, channel_ids, errors, warnings):
     return out
 
 
+def _clean_virtual_meta(item, label, warnings):
+    """虚拟池候选项的展示元数据（能力/上下文），口径与 model_pool 一致。
+
+    这些字段只给管理页渲染标签用，不参与选路；不随配置落盘的话，自定义池里
+    登记、但没进 auto-router 池的模型一保存就丢掉「图形 / 实测窗口」标签。
+    """
+    out = {}
+    raw_caps = item.get("capabilities")
+    if raw_caps is None and "multimodal" in item:
+        raw_caps = ["text", "image"] if _coerce_bool(
+            item.get("multimodal"), False) else ["text"]
+    if isinstance(raw_caps, str):
+        raw_caps = re.split(r"[,，\s]+", raw_caps.strip())
+    caps = []
+    for c in (raw_caps if isinstance(raw_caps, list) else []):
+        name = str(c).strip().lower()
+        if not name:
+            continue
+        if name in MODEL_CAPABILITIES:
+            if name not in caps:
+                caps.append(name)
+        else:
+            warnings.append("%s 的能力 %r 无法识别，已忽略" % (label, c))
+    if raw_caps not in (None, "", []) and not isinstance(raw_caps, (list, str)):
+        warnings.append("%s 的 capabilities 必须是数组" % label)
+    if "text" not in caps:
+        caps.insert(0, "text")
+    if "capabilities" in item or "multimodal" in item:
+        out["capabilities"] = caps
+    if "image_data_uri" in item:
+        out["image_data_uri"] = _coerce_bool(item.get("image_data_uri"), True)
+    if "context_length" in item:
+        try:
+            ctx = int(item.get("context_length"))
+        except (TypeError, ValueError):
+            warnings.append("%s 的 context_length 不是整数，已忽略" % label)
+        else:
+            if 1024 <= ctx <= 50_000_000:
+                out["context_length"] = ctx
+            else:
+                warnings.append("%s 的 context_length 超出合理范围，已忽略" % label)
+    probe = item.get("context_probe")
+    if isinstance(probe, dict):
+        p = {}
+        if probe.get("context") is not None:
+            try:
+                p["context"] = int(probe["context"])
+            except (TypeError, ValueError):
+                pass
+        for key in ("source", "method", "detail", "cid"):
+            if key in probe:
+                p[key] = str(probe.get(key) or "")[:200]
+        if probe.get("checked_at") is not None:
+            try:
+                p["checked_at"] = float(probe["checked_at"])
+            except (TypeError, ValueError):
+                pass
+        if p:
+            out["context_probe"] = p
+    return out
+
+
+def model_metadata_targets(cfg, model):
+    """配置里所有代表该模型的条目：auto-router 池 + 内置/自定义虚拟池候选项。
+
+    能力/上下文探测写回时一次改全，避免「模型只在自定义池里」时找不到落点。
+    """
+    targets = []
+    for entry in (cfg.get("model_pool") or []):
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip() == model:
+            targets.append(entry)
+    pools = [cfg.get("auto_router")] + list(cfg.get("auto_pools") or [])
+    for pool in pools:
+        for cand in ((pool or {}).get("candidates") or []):
+            if isinstance(cand, dict) and str(cand.get("model") or "").strip() == model:
+                targets.append(cand)
+    return targets
+
+
 def _validate_virtual_pool(raw, label, channel_ids, pool_ids, reserved_ids,
                            errors, warnings, default_id, required=False):
     """单个虚拟地址池的公共校验，内置 auto_router 与自定义 auto_pools 共用。
@@ -366,7 +446,7 @@ def _validate_virtual_pool(raw, label, channel_ids, pool_ids, reserved_ids,
     """
     default = {"enabled": False, "id": default_id, "strategy": "priority",
                "rotation_scope": "client", "affinity_window": DEFAULT_AFFINITY_WINDOW,
-               "candidates": []}
+               "preferred_models": None, "candidates": []}
     if raw is None:
         return default
     if not isinstance(raw, dict):
@@ -430,14 +510,23 @@ def _validate_virtual_pool(raw, label, channel_ids, pool_ids, reserved_ids,
                     continue
                 provs.append(cid)
                 seen_p.add(cid)
-            candidates.append({"model": model, "providers": provs})
+            cand = {"model": model, "providers": provs}
+            cand.update(_clean_virtual_meta(
+                item, "虚拟池 %s 候选项 %r" % (label, model), warnings))
+            candidates.append(cand)
 
+    # 优先模型每池独立：缺省 None = 回退顶层 dynamic_sort.preferred_models（老配置行为），
+    # 显式 [] = 该池不要用全局名单。两种写法都归一化成 模型 / 模型@供应商。
+    preferred = None
+    if "preferred_models" in raw and raw.get("preferred_models") is not None:
+        preferred = normalize_preferred(raw.get("preferred_models"))
     return {"enabled": _coerce_bool(raw.get("enabled", True), True),
             "id": mid, "strategy": strategy, "rotation_scope": scope,
             "affinity_window": _coerce_float(raw.get("affinity_window"),
                                              DEFAULT_AFFINITY_WINDOW,
                                              "%s.affinity_window" % label,
                                              errors, minimum=0),
+            "preferred_models": preferred,
             "candidates": candidates}
 
 

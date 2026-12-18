@@ -298,6 +298,8 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
   顶层 `keys` 尤其致命（整个 API 鉴权失效）。已修 + 两条测试锁定。
 - 管理页「资源池」卡片可拖动 / ▲▼ 排序、勾选启停、移除提供者；
   「模型检测」按供应商探测后单选 / 多选加入。改名时自动同步 provider 引用。
+  池内从上到下即 `/v1/models` 对外展示与 auto 选路的候选顺序；拖动 / ▲▼ 只改草稿，
+  点「保存全部配置」才落盘，随后手动拖动即切回手工顺序（运行时动态排序不写盘，见 §3.11）。
 - 探测实现见 `model_probe.py`：official 走 `{base_url}/models`（真实上游列表）；
   mobilework 读端口文件探本地代理 `/v1/models` → `/models`，404 时回退内置默认模型表；
   web 无发现接口，返回内置清单并注明来源。探测只读、不改配置。
@@ -364,13 +366,18 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
   采信 `/gateway/v1/model/info` 的 `modalities.input`，不发极小请求。实测 5 个模型：
   deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3-flash / qwen3.6-35b-a3b =
   text+image，glm-5.3 = text；`image_data_uri=True`；detail 注明「直连 /gateway/v1/model/info」。
+  zhanlu_kilo 同源走 `zl serve GET /provider` 的 `capabilities.input`，同样不发极小请求；
+  两者只是官方元数据端点不同，判据一致。
 - **探测时机**：`app/capability_probe.py` 按 `(模型, 供应商)` 内存缓存，命中不联网。
   只有管理页「加入资源池」（首次加入）和显式「重测能力」(force) 会调用
   `POST /admin/api/model-pool/capabilities`；`check_all` / `model-health/check`
   / 可达性检测都不碰能力探测。只探 image/audio；video 没有可靠最小样本、
   web 有风控，均跳过。网络/鉴权/5xx 视为「没测出来」，不写缓存。
-  请求带 `persist:true` 时，服务端以磁盘配置为准只改该模型的 `capabilities`
-  并原子写回 + 热重载，不覆盖页面其它未保存草稿；所以「重测能力」刷新后仍在。
+  请求带 `persist:true` 时，服务端以磁盘配置为准改该模型在**auto-router 池及全部
+  虚拟池候选**里的 `capabilities` 并原子写回 + 热重载，不覆盖页面其它未保存草稿；
+  上下文实测同理。管理页 `syncModelMeta()` 同步修页面草稿，`buildConfigPayload()`
+  把元数据随候选一起提交——否则只在虚拟池登记、没进 auto-router 池的模型
+  （实测：coding-plan 里的 MiniMax-M4）一点「保存全部配置」就丢图形标签。
   管理页展示为小标签，不再用下拉框编辑。
 - 实现在 `app/auto_router.py`；`ChannelPool.__init__` 构造 `pool.auto_router`，
   热重载重建池子时一并重建。`_Breaker.peek()` 只读判断熔断状态，**不消耗半开探针**，
@@ -422,16 +429,68 @@ Trae 侧只需切换模型 ID，无需改中转配置。
   停用的不暴露；兼容没有 `virtual_routers` 方法的老池对象（只列内置池）。
 - **管理接口**：`GET /admin/api/overview` 的 `model_pool` 首位插入全部虚拟池行；
   `auto_router` 字段保留（内置池 describe），新增 `auto_pools: [describe, ...]`。
+  另加 `pool_views`：内置 auto-router 一组 + 每个自定义虚拟池（含停用池），逐池列出
+  候选模型（带能力/上下文/供应商状态）。内置 auto-router 候选留空即取 auto-router 池全部
+  模型，**不要再单列一份 `__default__`**——同一批模型会在总览里逐行重复。现在内置那组
+  直接标成「auto-router」，既和管理页叫法一致又不重复；候选非空时按候选列。
+  总览页「模型资源池」据此多一列「资源池」，**所有池的池内模型都能看见**，不再只列
+  内置池；`model_pool` 摘要行口径不变。
   `pool.snapshot()`（`/v1/status`）同样新增 `auto_pools`。
-- **管理页**：「虚拟自动模型」卡片后新增「自定义虚拟地址池」卡片，列表式增删，
-  每池含启用/对外 ID/策略/轮换范围/亲和窗口（分钟）/候选模型（逗号分隔），
-  字段与内置池一致。前端 `autoPoolsDraft` 草稿：`renderAutoPools()` 渲染、
-  `collectAutoPools()` 从 `data-pi/data-k` 属性收集、`addAutoPool()/removeAutoPool()`
-  增删；`loadConfig()` 回显、`buildConfigPayload()` 提交 `auto_pools`。CRLF 格式保持。
+- **管理页**：资源池与虚拟池**已合并为单一「资源池」页**（2026-12-18 五次调整，
+  取消独立「虚拟池」分页与 `page-vpool`）。页顶一行池切换条 `renderPoolSwitcher()`：
+  第一项「auto-router」不可删，其后是自定义池，末尾「+ 新增池」。
+  **命名统一**（2026-12-18）：页面里不再出现「默认资源池」这个叫法，一律叫
+  `auto-router` ——切换条第一项、内置池优先模型卡、总览「资源池」列的徽标、
+  基础设置里的「全局优先模型」括号说明，全部改成 `auto-router`。
+  池切换条第一项显示 `auto-router`，对应 `poolCur = -1`（`modelPoolDraft`），
+  它就是内置虚拟池那一档；`>=1` 表示 `autoPoolsDraft[poolCur]`（自定义池）。
+  **内置 auto-router 仍留在 `autoPoolsDraft[0]` 作草稿（不出现在切换列表、不在 UI 编辑），
+  保存时照常写回 `auto_router`**，避免丢配置。`poolCur = -1` 表示默认池（modelPoolDraft），
+  `>=1` 表示 `autoPoolsDraft[poolCur]`（自定义池）。
+  `currentPoolItems()/setCurrentPoolItems()` 把「当前池模型数组」抽象成统一结构
+  `[{id, providers, ...}]`，因此**默认池与自定义池共用同一套界面与函数**：
+  `renderResourcePool()` 列表、拖动 `poolDrop` / ▲▼ `movePool` / `removePoolModel`、
+  `sortPoolBy`、`recheckPoolCapabilities`、`measureContextOne`、`probeAllContexts`，
+  以及「模型检测（按供应商）→ 勾选 → `addProbedToPool()` 选中的加入当前池」。
+  `selectPool(idx)` 切换时**整套重渲**（切换条 + 设置区 + 模型列表）并隐藏上池检测结果，
+  修复「选了自定义池下方配置不跟随」；切换前 `collectVPoolSettings()` 回写当前池字段，
+  避免未保存字段串池。自定义池设置区 `#vpool-settings [data-vk]`（对外 ID/启用/策略/
+  轮换范围/亲和分钟）只在自定义池显示，`renderPoolSettings()/collectVPoolSettings()`
+  按当前池读写。`addVPool()/removeVPool()` 增删自定义池，`poolCur <= 0` 拦截删内置。
+  载入时内置池与自定义池候选都由 `{model, providers}` 映射为 `{id, providers}`
+  （`poolCandidatesFromConfig()`）：**候选自己存的能力/上下文优先，auto-router 池只补
+  缺失项**；提交时 `buildConfigPayload()->poolCandidatesToConfig()` 反向映射回
+  `{model, providers, ...元数据}`，`allPools[0]` 写回 `auto_router`（去 builtin）、
+  `slice(1)` 写回 `auto_pools`。候选元数据字段由 `config_editor._clean_virtual_meta()`
+  校验后落盘，不参与选路，仅保证「图形 / 实测窗口」标签刷新不丢。
+  供应商改名同步遍历全部池候选。CRLF 格式保持。
+- **每池独立优先模型**（2026-12-18）：`auto_router` 与每个 `auto_pools[]` 都可带
+  `preferred_models`（数组或逗号串，`dynamic_rank.normalize_preferred()` 归一化去重），
+  各自按池名单独设「买了套餐要优先用完的」模型。`AutoRouter._rank_config()` 用池级名单
+  覆盖顶层 `dynamic_sort.preferred_models`，两处消费点同一份：五层排序的③优先层
+  （`DynamicRanker.rank(config_override=...)`）与 `preferred_pairs_first()`；会话让位、
+  路由留痕也跟着走池级名单。**三态口径**：缺省/字段缺失 → `None` = 回退全局名单
+  （老配置行为不变）；`[]` = 该池显式不用优先模型；非空数组 = 只用本池名单。
+  管理页：默认池 tab 显示「内置 auto-router · 优先模型」框（绑 `autoPoolsDraft[0]`），
+  自定义池在「自定义池设置」里有 `data-vk="preferred_models"` 框；两者留空=沿用全局、
+  填单个 `-` = 清空（存 `[]`）/填模型名=本池名单，切池与保存都调 `collectBuiltinPreferred()` /
+  `collectVPoolSettings()` 收草稿，不丢。auto-router 池（真实模型 `ordered_for_model()`）
+  仍直接用顶层名单，不受各池覆盖影响。
 - **配置热重载**：`app.build_channel_pool()` 传 `auto_pools_config=config.get("auto_pools")`，
   保存配置即生效，无需重启（与内置池一致）。
+- **实网验证口径**（2026-12-18，重启后核对）：池级名单只走 `AutoRouter` 这一条路，
+  **auto-router 池（真实模型 `ordered_for_model()`）不吃池级覆盖**，仍读顶层
+  `dynamic_sort.preferred_models`；要改 auto-router 池的优先顺序就改「基础设置 → 动态排序」
+  那个框。`preferred_models` 允许写成单个字符串（含逗号分隔），
+  `config_editor` 用 `dynamic_rank.normalize_preferred()` 归一化，落盘是数组。
+  管理页 `PUT /admin/api/config` 保存后热重载即刻生效，实测 `overview.auto_pools[].preferred_models`
+  立刻变成新值，**不需要重启进程**。
 
-**实测/回归**：新增 `tests/test_auto_pools.py`（36 PASS）：配置校验（缺省空数组、
+**实测/回归**：`tests/test_auto_pools.py`（85 PASS，P9 已改为**单页合并**断言：
+纯 CRLF、vpool 分页清零、`pool-switcher` 切换条、内置池不在切换列表、内置不可删/
+自定义可增删、`selectPool` 整套刷新与结果串台防护、字段按池读写、当前池数组抽象、
+检测加入作用于当前池、共用拖动/▲▼/移除、候选映射回 `{model, providers}`、
+提交拆分两段、字段说明齐全）：配置校验（缺省空数组、
 合法多池、与真实模型/内置池/池间重名、未知供应商、缺 id、非数组）、多池持有与
 按 ID 查找、`/v1/models` 暴露全部启用池、各池独立候选与 round_robin、亲和隔离
 （同 client 不同池钉不同模型）、HTTP 端到端（自定义池 ID 解析为真实模型并带
@@ -1324,8 +1383,12 @@ JWK 转密钥：把 `d/x/y` 解成整数，`(x,y)` 构造公钥，
 - **手工触发**：`POST /admin/api/model-health/check`，body 可选 `{"models":[...]}`，
   返回 `{ok, checked, models, describe}`；管理页两个「立即检测模型」按钮都走它，
   且会强制重跑极小探测（不受后台冷却影响）。
-- **状态展示**：总览 `model_pool[].model_health` 与资源池 table 的 badge 取自同一份状态；
-  3 秒轮询只在内容变化时重绘，不打断拖动。
+- **检测目标含虚拟池**：`check_all()` 不只扫 `model_pool`，还遍历 `pool.virtual_routers()`
+  的 `_candidate_specs()`（model+cid 去重）。只在默认池登记时，coding-plan 的 MiniMax-M4
+  这类「只在自定义池出现」的模型会永远停在「未检测 / 模型可用 --」。
+- **状态展示**：总览 badge 与资源池 table 取自同一份状态；`loadOverview()` 先收
+  `model_pool[].model_health`，再遍历 `pool_views[].rows` 补虚拟池候选（后者覆盖同名键），
+  否则虚拟池行即使后端有状态也显示未检测。3 秒轮询只在内容变化时重绘，不打断拖动。
 - **健康度指标**：状态行带 `health_ok` / `health_total` / `health_rate`（存活次数 / 探测总次数 ×100，
   无探测为 `null`）。真实调用、清单核对、极小探测各算一次；同一模型多供应商在管理页合并分子分母。
   `reset_calls()` 会连同健康度一起清零——它清的是「本进程累计的证据」，不是历史事实。
@@ -1339,8 +1402,8 @@ JWK 转密钥：把 `d/x/y` 解成整数，`(x,y)` 构造公钥，
 - **动态选路（`dynamic_rank.py`）**：`config.dynamic_sort.enabled`（默认关）或
   `auto_router.strategy="dynamic"`（即使总开关关也生效）走五层字典序，不加权求和：
   ①硬门槛（熔断/不可达/清单下架/持续失败）沉底 → ②模态匹配（只在请求真的带图/音/视频
-  时才把覆盖该模态的模型提前，含 `image_data_uri=false` 分流）→ ③优先模型
-  （`dynamic_sort.preferred_models`）→ ④质量档（滑动窗口健康度按 95%/70% 切三档，
+  时才把覆盖该模态的模型提前，含 `image_data_uri=false` 分流）→   ③优先模型（auto-router 池用顶层 `dynamic_sort.preferred_models`；虚拟池用各自
+  `auto_router` / `auto_pools[].preferred_models`，见 §3.8.1）→ ④质量档（滑动窗口健康度按 95%/70% 切三档，
   无样本进观察档）→ ⑤速度档（以池内最快为基准，20% 内视为同档）
   → 同档保持手工顺序。观察档按请求数轮转，给冷启动模型机会；阈值附近保留上一档避免抖动。
   **优先模型**：写 `["MiniMax-M3@minimax"]`（或只写模型名覆盖所有供应商），命中后只要过硬
@@ -1388,12 +1451,15 @@ JWK 转密钥：把 `d/x/y` 解成整数，`(x,y)` 构造公钥，
 - **落盘**：结果写入 `model_pool[i].context_probe`（含 source/method/detail/checked_at/cid），
   成功时同时写 `context_length`；`validate_config` 保留这两个字段，
   `aggregate_models` 让实测值优先于适配器内置表，虚拟模型报池中实测最小值。
+  适配器清单自带的 `context_length` 只标「清单值 · 未实测」，不冒充实测；读不到标「未测出」。
 - **zhanlu 直连（2026-12-17 补）**：直连网关 `/v1/chat/completions` 对超大 max_tokens 只回
   泛化 400（「请求参数错误」），不披露 context；带 query 的 `/v1/models?detail=1` 还会被
   nginx 401。官方窗口在 `GET {gateway}/gateway/v1/model/info` 的
   `data[].model_info.limit.{context,output}` 与 `modalities.input`（zl.exe 客户端也读它），
   `ZhanluAdapter.provider_meta()` 按 modelID 缓存并降级返回 `{}`；`measure_context`
   走 `kind == "zhanlu"` 分支调 `meta_for`，method/source=provider-meta（前端「官方 N」）。
+  zhanlu_kilo 同样不发探测请求：`kind == "zhanlu_kilo"` 直接读 `zl serve GET /provider`
+  的官方 `limit.context`（响应同时带 `limit.output`），标「官方 N」；读不到才标「未测出」。
   实测值：deepseek-v4.1-flash / deepseek-latest-flash / glm-5.3 / glm-5.3-flash 均
   context=1048576（glm 的 output=131072，其余 65536），qwen3.6-35b-a3b=262144。
   注意 max_tokens 的接受边界（deepseek 393216、glm 131072、qwen 65536）只是输出上限，
@@ -1980,10 +2046,10 @@ C:\Python314\python.exe tests\test_config_editor.py   # 37 PASS（校验/合并/
 C:\Python314\python.exe tests\test_dynamic_rank.py    # 27 PASS（四层排序/滞回/观察轮转/冷却冻结/选路集成/滑动窗口）
 C:\Python314\python.exe tests\test_auto_router.py     # 48 PASS（虚拟 auto 配置/列表/选路/能力过滤/data URI 分流/熔断轮换/HTTP 端到端/选路可观测）
 C:\Python314\python.exe tests\test_health_monitor.py  # 40 PASS（迟滞/白名单过滤/不可达503/恢复清熔断/enabled 落地/健康度/安静时段）
-C:\Python314\python.exe tests\test_admin_auth.py      # 25 PASS（登录/会话/改密失效）
+C:\Python314\python.exe tests\test_admin_auth.py      # 48 PASS（登录/会话/改密失效 + 总览多资源池分组）
 C:\Python314\python.exe tests\test_launch_flags.py    # 6 PASS（启动参数含 --no-access-log / --no-proxy-headers）
 C:\Python314\python.exe tests\test_client_origin.py   # 9 PASS（本机进程名/外部 IP 归因）
-C:\Python314\python.exe tests\test_model_health.py    # 63 PASS（清单核对/成功率/探测默认关/探失败拦截/冷却/对外列表/健康度/响应耗时/安静时段）
+C:\Python314\python.exe tests\test_model_health.py    # 115 PASS（清单核对/成功率/探测默认关/探失败拦截/冷却/对外列表/健康度/响应耗时/安静时段/虚拟池候选纳入检测）
 C:\Python314\python.exe tests\test_quiet_gate.py     # 18 PASS（跨天/多区间/边界/坏配置按未启用/describe）
 C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/token用量核验/缓存/force/web跳过/URL回退/只收URL标记/失败不误判）
 C:\Python314\python.exe tests\test_route_retry_rotation.py # 65 PASS（上游不可用同通道重试/跨通道轮换回退/4xx直达/熔断计数/虚拟与@cid/流式慢路径保活/中途断流/错误文本解析/配置默认值）
@@ -2078,5 +2144,13 @@ C:\Python314\python.exe tests\test_route_retry_rotation.py # 65 PASS（上游不
 - `tray.py` 健康/管理 URL 用 `_client_host()` 把 `0.0.0.0` 归一到 `127.0.0.1`。
 - 测试新增 `tests/test_admin_auth.py` 25 PASS；全套 37+34+22+34+25=152 PASS。
 
-- 2026-12-18：新增自定义虚拟地址池 `auto_pools`，`tests/test_auto_pools.py` 36 PASS；
-  全套 43 套测试逐一运行全部通过（`test_auto_router` 75 PASS 无回归）。
+- 2026-12-18：新增自定义虚拟地址池 `auto_pools`；管理页先把虚拟池做成独立分页，
+  后按用户要求**合并回单一「资源池」页**：一行池切换条 + 默认池/自定义池共用同一套
+  模型管理界面（检测加入、排序、拖动、移除、能力/上下文），切换整套刷新、内置池不可删。
+  `tests/test_auto_pools.py` 85 PASS（P9 为单页合并断言），全套 43 套测试逐一运行全部通过
+  （`test_auto_router` 75 PASS 无回归）。
+- 2026-12-18：管理页里「默认资源池」这个叫法全部换成 `auto-router`（切换条第一项、
+  内置池优先模型卡、总览「资源池」列徽标、基础设置「全局优先模型」括号说明、
+  不可删除的 toast 文案），代码注释与本文档同步；`pool_views[].label` 内置池返回
+  `auto-router`（原来叫「默认资源池（内置）」）。改名只动展示文案，配置键名
+  `auto_router` / `auto_pools` 与 `poolCur=-1` 的语义没变。

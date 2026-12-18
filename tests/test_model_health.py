@@ -617,6 +617,37 @@ def test_fresh_call_overrides_stale_quota_probe():
     check("调用过期后额度探测重新生效", s2["state"] == "quota_exhausted", s2)
 
 
+def test_virtual_pool_candidates_detected():
+    """虚拟池候选（不在默认资源池）必须纳入模型可用性检测。"""
+    print("== M11 虚拟池候选纳入检测 ==")
+    orig = model_health.probe_channel
+    model_health.probe_channel = lambda ch: {
+        "models": [{"id": "m1", "source": "upstream"},
+                   {"id": "m2", "source": "upstream"}], "note": "", "error": ""}
+    try:
+        a = MemAdapter("a")
+        pool = ChannelPool(
+            [a], model_pool=[{"id": "m1", "providers": [a.cid], "enabled": True}],
+            auto_router_config={"enabled": False},
+            auto_pools_config=[{"enabled": True, "id": "coding-plan",
+                                "strategy": "priority",
+                                "candidates": [{"model": "m2", "providers": [a.cid]}]}])
+        holder = [pool]
+        mh = ModelHealth({"catalog_check": True, "probe": {"enabled": False}},
+                         get_pool=lambda: holder[0],
+                         get_config=lambda: {"channels": [{"id": a.cid, "kind": "official"}]})
+        pool.model_health = mh
+        rows = mh.check_all(force=True)
+        check("虚拟池候选模型被检测", any(r.get("model") == "m2" for r in rows), rows)
+        s = mh.state_for("m2", a.cid)
+        check("虚拟池候选状态不是未检测", s["state"] != "unverified", s)
+        check("重复模型只检测一次",
+              len([r for r in rows if r.get("model") == "m2" and r.get("cid") == a.cid]) == 1,
+              rows)
+    finally:
+        model_health.probe_channel = orig
+
+
 if __name__ == "__main__":
     test_config()
     test_calls()
@@ -628,6 +659,7 @@ if __name__ == "__main__":
     test_quota_exhausted_not_counted()
     test_fresh_call_overrides_stale_quota_probe()
     test_model_offline()
+    test_virtual_pool_candidates_detected()
     test_usable_and_pool()
     test_api_and_wiring()
     print("\n最终 %d PASS, %d FAIL" % (PASS, FAIL))

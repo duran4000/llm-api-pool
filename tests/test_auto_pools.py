@@ -15,6 +15,7 @@
   P6 HTTP 端到端：请求自定义池被解析为该池候选，响应带 resolved 头
   P7 池内候选全失败时重试/轮换行为与内置一致（走同一编排）
   P8 老配置（无 auto_pools / 无 virtual_routers 的老池对象）兼容
+  P9 管理页统一界面：内置池与自定义池同一套字段，内置池不可删除
 
 运行：C:/Python314/python.exe tests/test_auto_pools.py
 """
@@ -31,7 +32,7 @@ sys.modules.setdefault("app", _fake_app)
 
 from base import Adapter, UpstreamError, UPSTREAM_UNAVAILABLE  # noqa: E402
 from common import RecentBuffer  # noqa: E402
-from config_editor import validate_config  # noqa: E402
+from config_editor import validate_config, model_metadata_targets  # noqa: E402
 from pool import ChannelPool  # noqa: E402
 from routes import aggregate_models, router as api_router  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
@@ -139,6 +140,33 @@ def test_config():
         {"enabled": True, "id": "x", "candidates": [{"model": "m1", "providers": ["nope"]}]}])
     check("候选项未知供应商被拦", any("未知供应商" in e for e in errs), errs)
 
+    # 能力/上下文属于候选模型自己的展示元数据：不在默认资源池登记的模型
+    # （如只在 coding-plan 里的 MiniMax-M4）也必须能随配置保存、刷新后还在。
+    cfg, errs, warns = pool_cfg(auto_pools=[{
+        "enabled": True, "id": "coding-plan", "candidates": [{
+            "model": "m1", "providers": ["a"], "capabilities": ["text", "image"],
+            "image_data_uri": False, "context_length": 131072,
+            "context_probe": {"context": 131072, "source": "preflight",
+                              "method": "preflight", "detail": "",
+                              "checked_at": 1700000000, "cid": "a"},
+        }]}])
+    cand = cfg["auto_pools"][0]["candidates"][0]
+    check("自定义池候选能力/上下文随配置保留",
+          not errs and cand.get("capabilities") == ["text", "image"]
+          and cand.get("image_data_uri") is False
+          and cand.get("context_length") == 131072
+          and cand.get("context_probe", {}).get("context") == 131072, (errs, cand))
+    targets = model_metadata_targets(cfg, "m1")
+    check("探测写回同时命中默认池与虚拟池候选", len(targets) == 2, targets)
+
+    cfg, errs, warns = pool_cfg(auto_router={
+        "enabled": True, "id": "auto-router", "candidates": [{
+            "model": "m2", "providers": ["b"], "capabilities": ["text", "image"]}]})
+    builtin_cand = cfg["auto_router"]["candidates"][0]
+    check("内置池候选能力同样保留",
+          not errs and builtin_cand.get("capabilities") == ["text", "image"],
+          (errs, builtin_cand))
+
     cfg, errs, warns = pool_cfg(auto_pools=[{"enabled": True, "candidates": []}])
     check("自定义池缺 id 被拦", any("不能为空" in e for e in errs), errs)
     check("缺 id 回落默认名不重复",
@@ -146,6 +174,20 @@ def test_config():
 
     cfg, errs, warns = pool_cfg(auto_pools={"enabled": True})
     check("auto_pools 非数组被拦", any("必须是数组" in e for e in errs), errs)
+
+    # 每池独立优先模型：数组/逗号串归一化；缺省 None=回退全局，显式 []=不用。
+    cfg, errs, warns = pool_cfg(auto_pools=[{
+        "enabled": True, "id": "pref", "candidates": [],
+        "preferred_models": "m2@a, m1, m2@a"}])
+    check("池优先模型归一化去重",
+          not errs and cfg["auto_pools"][0]["preferred_models"] == ["m2@a", "m1"],
+          (errs, cfg["auto_pools"][0].get("preferred_models")))
+    cfg, errs, warns = pool_cfg(auto_pools=[
+        {"enabled": True, "id": "no-pref", "candidates": []},
+        {"enabled": True, "id": "empty-pref", "candidates": [], "preferred_models": []}])
+    check("池优先模型缺省回退/显式清空两种口径",
+          cfg["auto_pools"][0]["preferred_models"] is None
+          and cfg["auto_pools"][1]["preferred_models"] == [], cfg["auto_pools"])
 
 
 def test_pool_holds_and_lookup():
@@ -288,6 +330,44 @@ def test_virtual_conflict_and_legacy():
     check("老池对象仍能列出内置 auto-router", "auto-router" in ids, ids)
 
 
+def test_per_pool_preferred_models():
+    print("== P10 每池独立优先模型（选路覆盖/回退/清空） ==")
+    # 两个池候选相同（m1 可由 a/b 提供），靠各自 preferred_models 选不同供应商。
+    ap = [
+        {"enabled": True, "id": "want-a", "strategy": "priority",
+         "preferred_models": ["m1@a"],
+         "candidates": [{"model": "m1", "providers": ["a", "b"]}]},
+        {"enabled": True, "id": "want-b", "strategy": "priority",
+         "preferred_models": ["m1@b"],
+         "candidates": [{"model": "m1", "providers": ["a", "b"]}]},
+        {"enabled": True, "id": "fallback", "strategy": "priority",
+         "candidates": [{"model": "m1", "providers": ["a", "b"]}]},
+        {"enabled": True, "id": "none", "strategy": "priority",
+         "preferred_models": [],
+         "candidates": [{"model": "m1", "providers": ["a", "b"]}]},
+    ]
+    ar = {"enabled": False, "id": "auto-router", "strategy": "priority",
+          "candidates": []}
+    p = mk_pool(ar, ap)
+    d_a = p.virtual_router("want-a").build_chain("c1")
+    d_b = p.virtual_router("want-b").build_chain("c1")
+    check("want-a 首选 a", d_a["chain"][0].cid == "a", d_a.get("chain"))
+    check("want-b 首选 b", d_b["chain"][0].cid == "b", d_b.get("chain"))
+    check("路由留痕标注本轮优先模型",
+          "preferred_first" in d_b.get("routing", {}), d_b.get("routing"))
+
+    # 回退全局：给 ranker 注入全局名单，fallback 池凑不上自己的就该用全局。
+    class FakeRanker:
+        enabled = False
+        def current_config(self):
+            return {"preferred_models": ["m1@b"]}
+    p.dynamic_ranker = FakeRanker()
+    d_fb = p.virtual_router("fallback").build_chain("c1")
+    check("留空池回退全局优先模型", d_fb["chain"][0].cid == "b", d_fb.get("chain"))
+    d_none = p.virtual_router("none").build_chain("c1")
+    check("显式清空的池不跟全局", d_none["chain"][0].cid == "a", d_none.get("chain"))
+
+
 def test_snapshot():
     print("== P8 状态快照含所有池 ==")
     ar = {"enabled": True, "id": "auto-router", "strategy": "priority",
@@ -302,6 +382,95 @@ def test_snapshot():
           s["auto_pools"][0]["strategy"] == "best", s.get("auto_pools"))
 
 
+def test_admin_ui_unified():
+    print("== P9 管理页：资源池与虚拟池合并为单页 ==")
+    path = os.path.join(os.path.dirname(__file__), "..", "app", "ui", "admin.html")
+    raw = open(path, "rb").read()
+    check("admin.html 仍为纯 CRLF",
+          raw.count(b"\r\n") == raw.count(b"\n") and b"\r\r\n" not in raw and
+          raw.count(b"\r") == raw.count(b"\r\n"))
+    html = raw.decode("utf-8")
+
+    # 两个页面合并：没有 vpool 分页，只有 page-pool
+    check("虚拟池分页已移除", '<div class="tab" data-page="vpool">虚拟池</div>' not in html and
+          'id="page-vpool"' not in html and 'data-page="vpool"' not in html)
+    check("资源池单页存在", html.count('id="page-pool"') == 1)
+    check("基础设置里已无手打候选卡片", "虚拟地址池（不绑定供应商）" not in html)
+    for token in ("renderVPool(", "collectVPoolDetail(", "vpoolCurrent",
+                  "addVPoolModel(", "toggleVPoolAddForm(", "vpool-cand-list",
+                  "vpoolResourcePairs", "addResourceModelsToVPool", "toggleVPickAll"):
+        check("旧引用已移除: " + token, token not in html)
+
+    # 顶部池切换条：默认池内置不可删、自定义池可增删，内置池不出现在切换列表
+    check("池切换条存在", 'id="pool-switcher"' in html and 'renderPoolSwitcher()' in html)
+    check("内置池标记 builtin 但不出现在切换列表",
+          'BUILTIN_POOL_DEFAULT' in html and 'builtin: true' in html and
+          'if (i === 0) return;' in html and
+          'auto-router（内置）不可删除' in html)
+    check("切换条第一项显示为 auto-router",
+          'const tabs = [{i: -1, label: "auto-router"}];' in html)
+    check("页面不再出现「默认资源池」旧叫法",
+          "默认资源池" not in html)
+    check("新增/删除池入口", 'onclick="addVPool()"' in html and
+          'onclick="removeVPool()"' in html and 'poolCur <= 0' in html)
+    check("选中池时整套界面刷新（配置不再不跟随）",
+          'function selectPool(idx)' in html and
+          'renderPoolSwitcher();' in html and 'renderPoolSettings();' in html and
+          'renderResourcePool();' in html and
+          'if (pr) pr.style.display = "none";' in html)
+    check("设置字段随切换刷新/收集",
+          'function renderPoolSettings()' in html and
+          'function collectVPoolSettings()' in html and
+          '#vpool-settings [data-vk]' in html)
+
+    # 默认池与自定义池共用同一套模型管理：检测加入、拖动/▲▼/移除、能力/上下文
+    check("当前池模型数组抽象", 'function currentPoolItems()' in html and
+          'function setCurrentPoolItems(arr)' in html and
+          'const list = currentPoolItems();' in html)
+    check("检测加入作用于当前池", '选中的加入当前池' in html and
+          'const found = list.find(x => x.id === m.id);' in html and
+          'list.push(entry);' in html)
+    check("共用拖动/▲▼/移除", 'poolDragStart(event, ${i})' in html and
+          'movePool(${i}, -1)' in html and 'removePoolModel(${i})' in html)
+    check("自定义池候选映射回 {model, providers}",
+          'model: c.id || c.model, providers: (c.providers || []).slice()' in html)
+
+    # 实测元数据必须跟着候选走：只在内存 item 上改一下，保存全部配置后照样丢。
+    for token in ("const POOL_META_KEYS = [\"capabilities\", \"image_data_uri\",",
+                  "function poolCandidatesFromConfig(", "function syncModelMeta(",
+                  "function poolCandidatesToConfig(", "syncModelMeta(item.id, meta)"):
+        check("候选元数据随配置落盘: " + token, token in html)
+    check("内置池候选也经同一映射保存",
+          'builtinPool.candidates = poolCandidatesToConfig(builtinPool.candidates)' in html)
+    check("模型健康状态从所有池的行聚合（虚拟池候选不再未检测）",
+          'for (const v of (d.pool_views || []))' in html and
+          'if (Array.isArray(m.model_health)) nextMH[m.id] = m.model_health;' in html)
+
+    # 每池独立优先模型：内置池与自定义池各有输入框，留空回退全局、'-' 显式清空
+    check("自定义池设置有本池优先模型输入框",
+          'data-vk="preferred_models"' in html and
+          "bp.preferred_models == null" in html and
+          "(v === \"-\" ? []" in html)
+    check("内置 auto-router 有独立优先模型框",
+          'id="builtin-preferred"' in html and 'id="cfg-builtin-preferred"' in html and
+          'function collectBuiltinPreferred()' in html)
+    check("全局优先模型标注为回退口径",
+          "全局优先模型（auto-router / 各池留空时沿用）" in html)
+
+    # 提交时仍拆回两段配置，保持后端结构不变
+    check("提交拆回 auto_router 与 auto_pools",
+          'auto_router: builtinPool' in html and
+          'auto_pools: customPools' in html and
+          'allPools.slice(1)' in html)
+
+    # 字段说明对齐
+    for label in ("priority（资源池优先级 + 熔断轮换）",
+                  "client（每个客户端各自轮换）",
+                  "各池独立计算",
+                  "不能与真实模型或其它池重名"):
+        check("统一字段说明: " + label, label in html)
+
+
 def main():
     test_config()
     test_pool_holds_and_lookup()
@@ -310,7 +479,9 @@ def main():
     test_affinity_isolated()
     test_http_end_to_end()
     test_virtual_conflict_and_legacy()
+    test_per_pool_preferred_models()
     test_snapshot()
+    test_admin_ui_unified()
     print("\n=== %d passed, %d failed ===" % (PASS, FAIL))
     return 1 if FAIL else 0
 

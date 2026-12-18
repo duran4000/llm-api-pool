@@ -25,6 +25,12 @@
          color:var(--muted); font-weight:500; transition:.15s; }
   .tab:hover { color:var(--text); }
   .tab.active { color:var(--primary); border-bottom-color:var(--primary); }
+  .pool-switcher { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .pool-switch-tab { padding:7px 15px; border:1px solid var(--border); border-radius:18px;
+    cursor:pointer; color:var(--muted); background:var(--card); font-size:13px; transition:.15s; }
+  .pool-switch-tab:hover { color:var(--text); border-color:var(--primary); }
+  .pool-switch-tab.active { background:var(--primary); color:#fff; border-color:var(--primary); }
+  .pool-switch-add { border-style:dashed; }
   .tab-save { margin-left:auto; align-self:center; }
   .page { display:none; }
   .page.active { display:block; }
@@ -233,7 +239,7 @@
     <div class="card" style="padding:0;overflow:hidden">
       <table class="overview-table">
         <thead><tr>
-          <th>顺序</th><th>模型 ID</th><th>供应商 / 能力（按池内顺序）</th><th>模型检测</th><th>状态</th>
+          <th>顺序</th><th>资源池</th><th>模型 ID</th><th>供应商 / 能力（按池内顺序）</th><th>模型检测</th><th>状态</th>
         </tr></thead>
         <tbody id="pool-overview-body"></tbody>
       </table>
@@ -358,70 +364,6 @@
       </div>
     </div>
 
-    <div class="card">
-      <div class="section-title">虚拟自动模型（不绑定供应商）</div>
-      <p class="hint" style="margin-bottom:12px">
-        客户端选择这个模型时，服务端按下面策略从资源池挑真实模型；候选失败会自动熔断轮换到下一个。
-        它是逻辑模型，不属于任何供应商，不能与池内真实模型重名。
-      </p>
-      <div class="fields-3">
-        <div class="field">
-          <label>启用虚拟模型</label>
-          <select id="cfg-auto-enabled">
-            <option value="true">启用</option>
-            <option value="false">停用</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>对外模型 ID</label>
-          <input type="text" id="cfg-auto-id" placeholder="auto-router">
-        </div>
-        <div class="field">
-          <label>选择策略</label>
-          <select id="cfg-auto-strategy">
-            <option value="priority">priority（资源池优先级 + 熔断轮换）</option>
-            <option value="round_robin">round_robin（轮流从资源池选）</option>
-            <option value="best">best（成功率 / 延迟最佳优先）</option>
-            <option value="random">random（随机起点 + 轮换）</option>
-            <option value="dynamic">dynamic（动态分层选路，等同开启动态排序）</option>
-          </select>
-        </div>
-      </div>
-      <div class="fields-2">
-        <div class="field">
-          <label>轮换计数范围（round_robin 用）</label>
-          <select id="cfg-auto-scope">
-            <option value="client">client（每个客户端各自轮换）</option>
-            <option value="global">global（所有请求统一轮换）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>候选模型（可选，逗号分隔）</label>
-          <input type="text" id="cfg-auto-candidates" placeholder="deepseek-chat@web, deepseek-flash@official">
-          <div class="hint">格式 模型@供应商；留空=自动使用资源池全部模型（按池内顺序）</div>
-        </div>
-      </div>
-      <div class="fields-2">
-        <div class="field">
-          <label>会话亲和窗口（分钟）</label>
-          <input type="number" id="cfg-auto-affinity" min="0" max="1440" step="1" value="10">
-          <div class="hint">同一会话钉住上次成功的（模型，供应商）；只有故障/下架/模态不匹配才换。0 = 关闭亲和</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="section-title">自定义虚拟地址池</div>
-      <p class="hint" style="margin-bottom:12px">
-        每个池都是一个独立对外模型 ID（如 coding-pool、cheap-pool），功能与上面的 auto-router 完全相同：
-        可自行添加模型候选，按该池自己的策略挑选/轮换；客户端在 /v1/models 看到并选择它们。
-        ID 不能与真实模型或其它池重名；候选格式 模型@供应商，留空=用资源池全部模型。
-      </p>
-      <div id="auto-pools-list"></div>
-      <div class="btn-row">
-        <button class="btn-primary" onclick="addAutoPool()">+ 新增地址池</button>
-      </div>
-    </div>
 
     <div class="card">
       <div class="section-title">供应商可达性检测</div>
@@ -588,9 +530,9 @@
           </select>
         </div>
         <div class="field" style="grid-column:1/-1">
-          <label>优先模型（买了套餐要优先用完的）</label>
+          <label>全局优先模型（auto-router / 各池留空时沿用）</label>
           <input type="text" id="cfg-dyn-preferred" placeholder="MiniMax-M3@minimax, 模型B">
-          <div class="hint">逗号分隔，写「模型」或「模型@供应商」。命中后只要供应商在线、模型在架、能力满足，就直接排最前——不再比健康度和速度。关闭动态排序也生效；同会话粘滞期间若钉住的不是优先模型，会让位给优先模型。</div>
+          <div class="hint">逗号分隔，写「模型」或「模型@供应商」。命中后只要供应商在线、模型在架、能力满足，就直接排最前——不再比健康度和速度。关闭动态排序也生效；同会话粘滞期间若钉住的不是优先模型，会让位给优先模型。auto-router 池直接用这份；每个虚拟池可在各自池设置里单独覆盖（留空即沿用这里）。</div>
         </div>
       </div>
     </div>
@@ -864,18 +806,89 @@
     </div>
   </div>
 
-  <!-- ============ 资源池 ============ -->
+  <!-- ============ 地址池（auto-router + 自定义池，同一套界面） ============ -->
   <div class="page" id="page-pool">
     <div class="card">
-      <div class="section-title">资源池（拖动调整模型顺序）</div>
+      <div class="section-title">地址池</div>
       <p class="hint" style="margin-bottom:12px">
-        池内模型从上到下即对外展示顺序；模型身份 = 模型名 + 供应商，同一模型名由不同供应商提供时视为各自独立的模型（ID 形如 模型名@供应商）。
-        池内模型才对外提供服务；未在池中登记的模型不可用。
-        供应商右侧的「文本 / 图形 / 音频 / 视频」小标签是实测能力：首次加入资源池时探测一次，「重测能力」才重发；探测后立即写入配置，刷新不丢。zhanlu_kilo 直接采信 zl /provider 官方输入模态，zhanlu 直连采信 /gateway/v1/model/info 的 modalities.input，都不发极小请求。「立即检测模型」不会发能力请求。
-        「测上下文」给上游发一个极小请求 + 超大 max_tokens，用上游 preflight 报错里的真实窗口值实测（MobileWork 已验证）；zhanlu_kilo 改读 zl /provider 的官方 limit.context，zhanlu 直连改读 /gateway/v1/model/info 的官方 limit.context，都标「官方 N」。清单预填值标「清单值 · 未实测」，读不到标「未测出」，不拿手写值冒充实测。结果写回配置，并优先用于 /v1/models 对外上报。
-        auto-router 收到带图、音、视频的请求时会跳过缺少该能力的模型。web 通道有风控，只标文本。
-        排序只改列表顺序，点「保存全部配置」后才生效；手动拖动 / ▲▼ 会切回手动顺序。
-        「动态调整（运行时）」不改配置：顺序由最近 30 分钟健康度 / 耗时算出，同时用于真实选路；须在基础设置里开启动态排序。
+        顶部切换池：第一项「auto-router」是内置池（不可删除），点它就是原来的资源池界面（模型清单 + 按供应商检测加入）。
+        其余是自定义池，可增删；选中任意一个池，下方的模型清单、检测加入、排序全部作用于这个池，界面与操作完全相同。
+        内置 auto-router 虚拟模型仍按它自己的配置从资源池挑模型，不在这里编辑。
+      </p>
+      <div id="pool-switcher" class="pool-switcher"></div>
+    </div>
+
+    <div class="card" id="builtin-preferred" style="display:none">
+      <div class="section-title">内置 auto-router · 优先模型</div>
+      <p class="hint" style="margin-bottom:12px">
+        内置虚拟池单独使用的优先模型名单；留空则沿用「动态排序」卡片里的全局名单。
+        与下方资源池里的模型顺序是两套东西：这里按虚拟池自己的候选挑模型。
+      </p>
+      <div class="field">
+        <label>优先模型（买了套餐要优先用完的）</label>
+        <input type="text" id="cfg-builtin-preferred" placeholder="留空 = 沿用全局名单；填 - = 不使用优先模型">
+        <div class="hint">逗号分隔，写「模型」或「模型@供应商」。留空 = 沿用全局；<b>-</b> = 本池不用；填模型名 = 只用本池名单。</div>
+      </div>
+    </div>
+
+    <div class="card" id="vpool-settings" style="display:none">
+      <div class="section-title">自定义池设置</div>
+      <div class="fields-3">
+        <div class="field">
+          <label>启用</label>
+          <select data-vk="enabled">
+            <option value="true">启用</option>
+            <option value="false">停用</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>对外模型 ID</label>
+          <input type="text" data-vk="id" placeholder="例如 coding-plan">
+          <div class="hint">客户端选它即按本池策略挑模型；不能与真实模型或其它池重名。</div>
+        </div>
+        <div class="field">
+          <label>选择策略</label>
+          <select data-vk="strategy">
+            <option value="priority">priority（资源池优先级 + 熔断轮换）</option>
+            <option value="round_robin">round_robin（轮流从资源池选）</option>
+            <option value="best">best（成功率 / 延迟最佳优先）</option>
+            <option value="random">random（随机起点 + 轮换）</option>
+            <option value="dynamic">dynamic（动态分层选路，等同开启动态排序）</option>
+          </select>
+        </div>
+      </div>
+      <div class="fields-2" style="margin-top:12px">
+        <div class="field">
+          <label>轮换计数范围（round_robin 用）</label>
+          <select data-vk="rotation_scope">
+            <option value="client">client（每个客户端各自轮换）</option>
+            <option value="global">global（所有请求统一轮换）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>会话亲和窗口（分钟）</label>
+          <input type="number" data-vk="affinity_min" min="0" max="1440" step="1">
+          <div class="hint">同一会话钉住上次成功的（模型，供应商）；只有故障/下架/模态不匹配才换。0 = 关闭。各池独立计算。</div>
+        </div>
+      </div>
+      <div class="fields-2" style="margin-top:12px">
+        <div class="field" style="grid-column:1/-1">
+          <label>本池优先模型（买了套餐要优先用完的）</label>
+          <input type="text" data-vk="preferred_models" placeholder="留空 = 沿用基础设置里的全局名单">
+          <div class="hint">逗号分隔，写「模型」或「模型@供应商」。本池命中后直接排最前，不再比健康度和速度；与本池策略、动态排序开关无关。留空 = 沿用「动态排序」里的全局名单；填一个短横线 <b>-</b> = 本池不使用优先模型；填模型名 = 只用本池名单。</div>
+        </div>
+      </div>
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn-danger btn-sm" onclick="removeVPool()">删除当前池</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title" id="pool-list-title">资源池（拖动调整模型顺序）</div>
+      <p class="hint" id="pool-list-hint" style="margin-bottom:12px">
+        池内顺序即展示 / 选用顺序，只有池内模型对外服务；同名不同供应商各算一个模型（名@供应商）。
+        小标签是实测能力与上下文，重测后自动保存；「立即检测模型」不测能力。带图 / 音 / 视频的请求会跳过不支持的模型，web 通道只标文本。
+        排序保存全部配置后生效；动态调整不改配置（须在基础设置开启动态排序）。细节见开发文档。
       </p>
       <div class="btn-row" style="margin-bottom:12px">
         <button class="btn-ghost" onclick="checkModelHealth()">立即检测模型</button>
@@ -894,7 +907,7 @@
         <span id="mh-pool-msg" style="color:var(--muted);font-size:12px"></span>
       </div>
       <div id="pool-list"></div>
-      <div class="ch-empty" id="pool-list-empty" style="display:none">资源池为空，可在下方检测模型并加入。</div>
+      <div class="ch-empty" id="pool-list-empty" style="display:none">当前池为空，可在下方检测模型并加入。</div>
     </div>
 
     <div class="card">
@@ -916,7 +929,7 @@
           <tbody id="probe-body"></tbody>
         </table>
         <div class="btn-row">
-          <button class="btn-primary btn-sm" onclick="addProbedToPool()">选中的加入资源池</button>
+          <button class="btn-primary btn-sm" onclick="addProbedToPool()">选中的加入当前池</button>
           <button class="btn-ghost btn-sm" onclick="toggleProbeAll(true)">全选</button>
           <button class="btn-ghost btn-sm" onclick="toggleProbeAll(false)">全不选</button>
         </div>
@@ -948,10 +961,10 @@ const $ = id => document.getElementById(id);
 let configData = null;       // GET /admin/api/config 的脱敏配置
 let editingCid = null;       // 正在编辑的供应商 id（null=新增）
 let channelsDraft = null;    // 前端编辑中的 channels 数组（字典）
-let modelPoolDraft = null;   // 资源池草稿：[{id, providers:[cid], enabled}]
+let modelPoolDraft = null;   // auto-router 池的模型草稿：[{id, providers:[cid], enabled}]
+let poolCur = -1;            // 当前选中的池：-1=auto-router(modelPoolDraft)，>=1=autoPoolsDraft[poolCur]
 let providerRuntime = {};    // 供应商实时状态：{cid: {state, detail, enabled, reachable}}
-let autoRouterDraft = null;  // 内置虚拟 auto 模型草稿
-let autoPoolsDraft = [];     // 自定义虚拟地址池草稿
+let autoPoolsDraft = [];     // 全部虚拟地址池草稿：第 0 项为内置默认池（builtin:true），其余可增删
 let probeResults = [];       // 最近一次模型检测结果
 const PROTECTED_KINDS = ["web", "mobilework", "zhanlu_kilo", "zhanlu"];  // 可改名，不可删除/改类型
 
@@ -1267,6 +1280,7 @@ function activatePage(name) {
     p.classList.toggle("active", p.id === "page-" + name));
   if (name === "logs") loadLogs();
   if (name === "recent") loadRecent();
+  if (name === "pool") { renderPoolSwitcher(); renderPoolSettings(); }
 }
 document.querySelectorAll(".tab").forEach(tab => {
   tab.onclick = () => activatePage(tab.dataset.page);
@@ -1545,8 +1559,9 @@ async function loadOverview() {
               ? `每 ${d.health_check.config.interval}s 检测 · 不可达 ${(d.health_check.down || []).length} 个`
               : `定期检测已关闭 · 当前不可达 ${(d.health_check.down || []).length} 个`)
           : ""],
-      ["资源池模型", (d.model_pool || []).length + " 个",
-        "对外暴露 " + (d.exposed_model_count || 0) + " 条（含供应商变体）"],
+      ["资源池模型", (d.pool_views || []).reduce((n, v) => n + (v.rows || []).length, 0) + " 个",
+        (d.pool_views || []).length + " 个池 · 对外暴露 "
+        + (d.exposed_model_count || 0) + " 条（含供应商变体）"],
       ["安静时段", (qh.invalid_ranges || []).length ? "配置无效"
         : (qh.active ? "安静中" : (qh.enabled ? "未到时段" : "未启用")),
         (qh.invalid_ranges || []).length
@@ -1574,7 +1589,14 @@ async function loadOverview() {
     // 模型级检测状态随总览一起带下来，供资源池页复用；只在内容变化时重绘，
     // 避免 3 秒轮询打断用户正在进行的拖动/输入。
     const nextMH = {};
+    // 虚拟池候选可能不在 model_pool 摘要里（如 coding-plan 的 MiniMax-M4），
+    // 只从摘要取会让它永远显示「未检测 / 模型可用 --」。改从每个池的行里取。
     for (const m of (d.model_pool || [])) nextMH[m.id] = m.model_health || [];
+    for (const v of (d.pool_views || [])) {
+      for (const m of (v.rows || [])) {
+        if (Array.isArray(m.model_health)) nextMH[m.id] = m.model_health;
+      }
+    }
     const nextRows = dyn.rows || [];
     const viewChanged = JSON.stringify(nextRows) !== JSON.stringify(window.dynamicRows || [])
       || !!dyn.enabled !== !!window.dynamicSortEnabled;
@@ -1585,8 +1607,11 @@ async function loadOverview() {
       if (configData) renderResourcePool();
     }
 
-    const poolItems = d.model_pool || [];
-    $("pool-overview-body").innerHTML = poolItems.length ? poolItems.map((m, i) => {
+    const poolViews = d.pool_views || [{
+      label: "auto-router", virtual: false, rows: d.model_pool || []}];
+    const poolRows = [];
+    poolViews.forEach(v => (v.rows || []).forEach(m => poolRows.push({m, v})));
+    $("pool-overview-body").innerHTML = poolRows.length ? poolRows.map(({m, v}, i) => {
       const states = m.provider_states || {};
       const registered = m.providers || [];
       const available = m.available_providers || [];
@@ -1597,8 +1622,13 @@ async function loadOverview() {
         return `<span class="badge" style="margin-right:4px;background:${c.bg};color:${c.fg}" title="${esc(cid)}：${esc(label)}">${esc(cid)}<span style="color:${providerStateFg(st)}"> · ${esc(label)}</span></span>`;
       }).join("");
       const stateKeys = registered.map(cid => states[cid] || "unknown");
+      const poolCell = v.virtual
+        ? `<span class="badge info">${esc(v.label || v.id)}</span>${v.enabled === false ? ' <span class="badge warn">池已停用</span>' : ""}`
+        : `<span class="badge">${esc(v.label || v.id || "auto-router")}</span>`;
       let st;
-      if (m.virtual) {
+      if (v.enabled === false) {
+        st = '<span class="badge warn">池已停用</span>';
+      } else if (m.virtual) {
         st = `<span class="badge ok">虚拟自动</span> <span style="color:var(--muted);font-size:12px">策略 ${esc(m.strategy || "priority")}</span>`;
       } else if (m.enabled === false) {
         st = '<span class="badge warn">已停用</span>';
@@ -1614,13 +1644,14 @@ async function loadOverview() {
       }
       return `<tr>
         <td class="mono">${i + 1}</td>
-        <td class="mono">${esc(m.id)}${contextTag(m)}${m.virtual ? '<span class="builtin-tag">不绑定供应商</span>' : ""}</td>
+        <td>${poolCell}</td>
+        <td class="mono">${esc(m.id)}${contextTag(m)}${m.virtual ? '<span class="builtin-tag">不绑定供应商</span>' : ""}${m.virtual_pool ? '<span class="badge info" style="margin-left:4px">池内候选</span>' : ""}</td>
         <td>${providers || (m.virtual ? '<span style="color:var(--muted);font-size:12px">自动从资源池选择</span>' : '<span style="color:var(--muted);font-size:12px">未指定供应商</span>')}${m.virtual ? "" : `<span class="overview-caps">${capabilityBadges(m)}</span>`}</td>
         <td>${m.virtual ? '<span style="color:var(--muted);font-size:12px">虚拟模型</span>'
           : `${modelHealthBadge(m.id)} ${modelHealthRate(m)} ${latencyTag(m)}`}</td>
         <td>${st}</td>
       </tr>`;
-    }).join("") : '<tr><td colspan="5" class="empty">资源池为空，/v1/models 将列出全部模型（兼容模式）</td></tr>';
+    }).join("") : '<tr><td colspan="6" class="empty">资源池为空，/v1/models 将列出全部模型（兼容模式）</td></tr>';
 
     const rows = ads.map(a => {
       const br = a.breaker_state === "open" ? '<span class="badge err">熔断中</span>'
@@ -1758,143 +1789,202 @@ async function clearLogs() {
 
 // ==================== 供应商配置 ====================
 
-const AUTO_ROUTER_DEFAULT = {enabled: false, id: "auto-router", strategy: "priority",
-  rotation_scope: "client", affinity_window: 600, candidates: []};
+// ==================== 地址池（auto-router + 自定义池，共用一套界面） ====================
+// autoPoolsDraft[0] 固定为内置 auto-router（builtin 仅前端标记，不写回配置，也不出现在可切换列表）。
+// poolCur = -1 表示当前是 auto-router（modelPoolDraft）；>=1 表示 autoPoolsDraft[poolCur]（自定义池）。
 const AUTO_POOL_DEFAULT = {enabled: false, id: "", strategy: "priority",
   rotation_scope: "client", affinity_window: 600, candidates: []};
+const BUILTIN_POOL_DEFAULT = {enabled: false, id: "auto-router", strategy: "priority",
+  rotation_scope: "client", affinity_window: 600, candidates: [], builtin: true};
 
-function poolCandidatesText(pool) {
-  return (pool.candidates || []).map(c =>
-    (c.providers || []).length
-      ? c.providers.map(cid => c.model + "@" + cid).join(",")
-      : c.model).join(", ");
+function currentPool() { return poolCur < 0 ? null : autoPoolsDraft[poolCur]; }
+
+// 当前池的模型数组：auto-router 池与自定义池字段结构统一为 [{id, providers, ...}]，
+// 自定义池保存时再映射回后端的 {model, providers}。
+function currentPoolItems() {
+  if (poolCur < 0) { modelPoolDraft = modelPoolDraft || []; return modelPoolDraft; }
+  const p = currentPool();
+  if (!p) return [];
+  p.candidates = p.candidates || [];
+  return p.candidates;
+}
+function setCurrentPoolItems(arr) {
+  if (poolCur < 0) modelPoolDraft = arr;
+  else currentPool().candidates = arr;
+}
+function currentPoolLabel() {
+  if (poolCur < 0) return "资源池";
+  const p = currentPool();
+  return (p && p.id) ? p.id : "自定义池";
 }
 
-function renderAutoPools() {
-  const host = $("auto-pools-list");
-  if (!host) return;
-  const pools = autoPoolsDraft || [];
-  if (!pools.length) {
-    host.innerHTML = '<div class="hint" style="padding:8px 0">暂无自定义地址池。点下方按钮新增。</div>';
-    return;
-  }
-  const stratOpts = ["priority", "round_robin", "best", "random", "dynamic"];
-  host.innerHTML = pools.map((p, i) => `
-    <div style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:12px">
-      <div class="btn-row" style="margin:0 0 10px">
-        <strong>地址池 ${i + 1}</strong>
-        <button class="btn-danger btn-sm" type="button" style="margin-left:auto"
-          onclick="removeAutoPool(${i})">删除此池</button>
-      </div>
-      <div class="fields-3">
-        <div class="field">
-          <label>启用</label>
-          <select data-pi="${i}" data-k="enabled">
-            <option value="true"${p.enabled ? " selected" : ""}>启用</option>
-            <option value="false"${p.enabled ? "" : " selected"}>停用</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>对外模型 ID</label>
-          <input type="text" data-pi="${i}" data-k="id" value="${esc(p.id || "")}" placeholder="coding-pool">
-        </div>
-        <div class="field">
-          <label>选择策略</label>
-          <select data-pi="${i}" data-k="strategy">
-            ${stratOpts.map(s => `<option value="${s}"${(p.strategy || "priority") === s ? " selected" : ""}>${s}</option>`).join("")}
-          </select>
-        </div>
-      </div>
-      <div class="fields-2">
-        <div class="field">
-          <label>轮换计数范围</label>
-          <select data-pi="${i}" data-k="rotation_scope">
-            <option value="client"${(p.rotation_scope || "client") === "client" ? " selected" : ""}>client</option>
-            <option value="global"${p.rotation_scope === "global" ? " selected" : ""}>global</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>会话亲和窗口（分钟）</label>
-          <input type="number" data-pi="${i}" data-k="affinity_min" min="0" max="1440" step="1"
-            value="${Math.round((p.affinity_window == null ? 600 : Number(p.affinity_window)) / 60)}">
-        </div>
-      </div>
-      <div class="field">
-        <label>候选模型（逗号分隔）</label>
-        <input type="text" data-pi="${i}" data-k="candidates" value="${esc(poolCandidatesText(p))}"
-          placeholder="deepseek-chat@deepseek, glm-5@zhanlu">
-        <div class="hint">格式 模型@供应商；留空=使用资源池全部模型</div>
-      </div>
-    </div>`).join("");
-}
+// 能力/上下文是展示元数据，候选模型即使没进 auto-router 池也要能随虚拟池落盘。
+const POOL_META_KEYS = ["capabilities", "image_data_uri", "context_probe",
+  "context_length", "multimodal"];
 
-function collectAutoPools() {
-  const nodes = document.querySelectorAll("#auto-pools-list [data-pi]");
-  const out = (autoPoolsDraft || []).map((p, i) => Object.assign({}, p));
-  nodes.forEach(n => {
-    const i = Number(n.getAttribute("data-pi")), k = n.getAttribute("data-k");
-    if (!out[i]) return;
-    if (k === "affinity_min") {
-      const v = Math.max(0, parseFloat(n.value) || 0) * 60;
-      out[i].affinity_window = v;
-    } else if (k === "candidates") {
-      out[i].candidates = parseAutoCandidates(n.value);
-    } else if (k === "enabled") {
-      out[i].enabled = n.value === "true";
-    } else {
-      out[i][k] = n.value.trim();
+function clonePoolMeta(src, dst) {
+  if (!src || !dst) return dst;
+  for (const k of POOL_META_KEYS) {
+    if (src[k] !== undefined && dst[k] === undefined) {
+      dst[k] = JSON.parse(JSON.stringify(src[k]));
     }
+  }
+  return dst;
+}
+
+// 后端候选是 {model, providers}；界面统一成 {id, providers} + 展示元数据。
+// 池自己的记录优先，auto-router 池只补缺失项，别反过来覆盖自定义池的实测结果。
+function poolCandidatesFromConfig(rawPool) {
+  return ((rawPool && rawPool.candidates) || []).map(c => {
+    const e = {id: c.id || c.model, providers: (c.providers || []).slice()};
+    clonePoolMeta(c, e);
+    clonePoolMeta((modelPoolDraft || []).find(m => m.id === e.id), e);
+    if (e.enabled === undefined) e.enabled = true;
+    return e;
   });
-  return out;
 }
 
-function addAutoPool() {
-  autoPoolsDraft = collectAutoPools();
+// 实测结果同时写回默认池和各虚拟池的同名模型，避免保存全部配置时被旧草稿盖掉。
+function syncModelMeta(model, meta) {
+  if (!model || !meta) return;
+  const pools = [{candidates: modelPoolDraft || []}].concat(autoPoolsDraft || []);
+  pools.forEach(p => (p.candidates || []).forEach(c => {
+    if ((c.id || c.model) !== model) return;
+    for (const k of Object.keys(meta)) {
+      if (meta[k] !== undefined) c[k] = JSON.parse(JSON.stringify(meta[k]));
+    }
+  }));
+}
+
+function poolCandidatesToConfig(list) {
+  return (list || []).map(c => {
+    const e = {model: c.id || c.model, providers: (c.providers || []).slice()};
+    for (const k of POOL_META_KEYS) {
+      if (c[k] !== undefined) e[k] = JSON.parse(JSON.stringify(c[k]));
+    }
+    return e;
+  });
+}
+
+function renderPoolSwitcher() {
+  const host = $("pool-switcher");
+  if (!host) return;
+  if (!autoPoolsDraft || !autoPoolsDraft.length) {
+    autoPoolsDraft = [Object.assign({}, BUILTIN_POOL_DEFAULT)];
+  }
+  if (poolCur >= autoPoolsDraft.length) poolCur = -1;
+  const tabs = [{i: -1, label: "auto-router"}];
+  autoPoolsDraft.forEach((p, i) => {
+    if (i === 0) return;  // 内置 auto-router 保留在草稿里，但不作为可编辑/可切换的池
+    tabs.push({i, label: (p.id || "").trim() || ("自定义池 " + i)});
+  });
+  host.innerHTML = tabs.map(t =>
+    `<span class="pool-switch-tab${t.i === poolCur ? " active" : ""}" onclick="selectPool(${t.i})">${esc(t.label)}</span>`
+  ).join("") + `<span class="pool-switch-tab pool-switch-add" onclick="addVPool()">+ 新增池</span>`;
+}
+
+function selectPool(idx) {
+  if (idx < 0) {
+    // 切走前把当前自定义池的字段收进草稿，避免切换丢失
+    if (poolCur > 0) collectVPoolSettings();
+    poolCur = -1;
+  } else {
+    if (!autoPoolsDraft[idx]) { toast("该池不存在", true); return; }
+    if (poolCur > 0) collectVPoolSettings();
+    poolCur = idx;
+  }
+  renderPoolSwitcher();
+  renderPoolSettings();
+  renderResourcePool();
+  resetPoolSort();
+  const pr = $("probe-result");
+  if (pr) pr.style.display = "none";  // 检测结果不跨池串台
+}
+
+function renderPoolSettings() {
+  const box = $("vpool-settings");
+  const builtinBox = $("builtin-preferred");
+  // auto-router 池（poolCur<0）显示内置 auto-router 的独立优先模型框；自定义池显示整块设置。
+  if (builtinBox) {
+    builtinBox.style.display = poolCur < 0 ? "" : "none";
+    const bp = autoPoolsDraft[0] || BUILTIN_POOL_DEFAULT;
+    const input = $("cfg-builtin-preferred");
+    if (input) input.value = bp.preferred_models == null ? ""
+      : (bp.preferred_models.length ? bp.preferred_models.join(", ") : "-");
+  }
+  if (!box) return;
+  const p = currentPool();
+  box.style.display = p ? "" : "none";
+  if (!p) return;
+  document.querySelectorAll("#vpool-settings [data-vk]").forEach(n => {
+    const k = n.getAttribute("data-vk");
+    if (k === "enabled") n.value = String(!!p.enabled);
+    else if (k === "affinity_min") n.value = String(Math.round(
+      (p.affinity_window == null ? 600 : Number(p.affinity_window)) / 60));
+    else if (k === "preferred_models") {
+      // null = 沿用全局（留空）；[] = 显式不用（短横线）；数组 = 本池名单
+      n.value = p.preferred_models == null ? ""
+        : (p.preferred_models.length ? p.preferred_models.join(", ") : "-");
+    }
+    else n.value = p[k] || (k === "strategy" ? "priority" : k === "rotation_scope" ? "client" : "");
+  });
+}
+
+function collectBuiltinPreferred() {
+  const bp = autoPoolsDraft[0];
+  const input = $("cfg-builtin-preferred");
+  if (!bp || !input) return;
+  const v = input.value.trim();
+  bp.preferred_models = !v ? null : (v === "-" ? []
+    : v.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean));
+}
+
+function collectVPoolSettings() {
+  collectBuiltinPreferred();
+  if (poolCur <= 0) return;
+  const p = currentPool();
+  if (!p) return;
+  document.querySelectorAll("#vpool-settings [data-vk]").forEach(n => {
+    const k = n.getAttribute("data-vk");
+    if (k === "enabled") p.enabled = n.value === "true";
+    else if (k === "affinity_min") p.affinity_window = Math.max(0, parseFloat(n.value) || 0) * 60;
+    else if (k === "preferred_models") {
+      const v = n.value.trim();
+      if (!v) p.preferred_models = null;                       // 沿用全局
+      else if (v === "-") p.preferred_models = [];             // 显式清空
+      else p.preferred_models = v.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+    }
+    else p[k] = n.value.trim();
+  });
+}
+
+function addVPool() {
+  if (poolCur > 0) collectVPoolSettings();
   autoPoolsDraft.push(Object.assign({}, AUTO_POOL_DEFAULT));
-  renderAutoPools();
+  poolCur = autoPoolsDraft.length - 1;
+  renderPoolSwitcher();
+  renderPoolSettings();
+  renderResourcePool();
+  toast("已新增自定义池，保存全部配置后生效");
 }
 
-function removeAutoPool(i) {
-  autoPoolsDraft = collectAutoPools();
-  autoPoolsDraft.splice(i, 1);
-  renderAutoPools();
+function removeVPool() {
+  if (poolCur <= 0) { toast("auto-router（内置）不可删除", true); return; }
+  autoPoolsDraft.splice(poolCur, 1);
+  poolCur = -1;
+  renderPoolSwitcher();
+  renderPoolSettings();
+  renderResourcePool();
+  toast("已删除地址池，保存全部配置后生效");
 }
+
 const DYNAMIC_SORT_DEFAULT = {enabled: false, window_minutes: 30, health_high: 95,
   health_low: 70, lead_ratio: 0.2, rebalance_cooldown: 300,
   observation_every: 5, quiet_freeze: true, preferred_models: []};
 const HEALTH_DEFAULT = {enabled: true, interval: 30, fail_threshold: 2,
   ok_threshold: 2, auto_disable: true};
 
-function autoCandidatesText() {
-  return (autoRouterDraft.candidates || []).map(c =>
-    (c.providers || []).length
-      ? c.providers.map(cid => c.model + "@" + cid).join(",")
-      : c.model).join(", ");
-}
 
-function parseAutoCandidates(text) {
-  const out = [], seen = new Set();
-  String(text || "").split(/[,，]/).map(s => s.trim()).filter(Boolean).forEach(token => {
-    const at = token.lastIndexOf("@");
-    const model = (at > 0 ? token.slice(0, at) : token).trim();
-    const cid = at > 0 ? token.slice(at + 1).trim() : "";
-    if (!model || seen.has(model)) return;
-    seen.add(model);
-    out.push({model, providers: cid ? [cid] : []});
-  });
-  return out;
-}
-
-function renderAutoRouter() {
-  const a = autoRouterDraft || AUTO_ROUTER_DEFAULT;
-  $("cfg-auto-enabled").value = String(!!a.enabled);
-  $("cfg-auto-id").value = a.id || "auto-router";
-  $("cfg-auto-strategy").value = a.strategy || "priority";
-  $("cfg-auto-scope").value = a.rotation_scope || "client";
-  $("cfg-auto-affinity").value = String(Math.round(
-    (a.affinity_window == null ? 600 : Number(a.affinity_window)) / 60));
-  $("cfg-auto-candidates").value = autoCandidatesText();
-}
 
 async function loadConfig() {
   try {
@@ -1903,8 +1993,18 @@ async function loadConfig() {
     providerRuntime = d.provider_runtime || {};
     channelsDraft = (configData.channels || []).map(c => JSON.parse(JSON.stringify(c)));
     modelPoolDraft = (configData.model_pool || []).map(c => JSON.parse(JSON.stringify(c)));
-    autoRouterDraft = JSON.parse(JSON.stringify(configData.auto_router || AUTO_ROUTER_DEFAULT));
-    autoPoolsDraft = (configData.auto_pools || []).map(p => JSON.parse(JSON.stringify(p)));
+    const builtin = Object.assign({}, BUILTIN_POOL_DEFAULT,
+      JSON.parse(JSON.stringify(configData.auto_router || {})));
+    builtin.id = builtin.id || "auto-router";
+    builtin.builtin = true;
+    builtin.candidates = poolCandidatesFromConfig(builtin);
+    autoPoolsDraft = [builtin].concat((configData.auto_pools || [])
+      .map(p => {
+        const q = JSON.parse(JSON.stringify(p));
+        q.candidates = poolCandidatesFromConfig(q);
+        return q;
+      }));
+    poolCur = -1;
 
     // 全局设置
     $("cfg-keys").value = (configData.keys || []).join(", ");
@@ -1960,9 +2060,9 @@ async function loadConfig() {
     ensureProviderColors(channelsDraft.map(c => c.id));
     $("probe-cid").innerHTML = probeOptions();
     renderChannelList();
+    renderPoolSwitcher();
+    renderPoolSettings();
     renderResourcePool();
-    renderAutoRouter();
-    renderAutoPools();
     cancelEdit();
   } catch (e) {
     toast("加载配置失败: " + e.message, true);
@@ -2228,11 +2328,13 @@ function saveChannel() {
       modelPoolDraft.forEach(m => {
         m.providers = (m.providers || []).map(c => c === oldId ? ch.id : c);
       });
-      if (autoRouterDraft) {
-        (autoRouterDraft.candidates || []).forEach(c => {
-          c.providers = (c.providers || []).map(cid => cid === oldId ? ch.id : cid);
+      if (autoPoolsDraft && autoPoolsDraft.length) {
+        autoPoolsDraft.forEach(vp => {
+          (vp.candidates || []).forEach(c => {
+            c.providers = (c.providers || []).map(cid => cid === oldId ? ch.id : cid);
+          });
         });
-        $("cfg-auto-candidates").value = autoCandidatesText();
+        renderPoolSwitcher();
       }
     }
   } else {
@@ -2308,7 +2410,8 @@ function tpsTag(m) {
 // 排序改的是草稿顺序（即真实池顺序），保存全部配置后生效。
 // 同分组内保持原顺序，避免同分模型被洗牌。
 function sortPoolBy(mode) {
-  if (!modelPoolDraft || !mode) return;
+  const list = currentPoolItems();
+  if (!list || !mode) return;
   if (mode === "dynamic") {
     if (!window.dynamicSortEnabled) {
       const sel = $("pool-sort");
@@ -2321,7 +2424,7 @@ function sortPoolBy(mode) {
     return;
   }
   if (mode === "manual") return;
-  const indexed = modelPoolDraft.map((m, i) => ({m, i}));
+  const indexed = list.map((m, i) => ({m, i}));
   if (mode === "image") {
     indexed.sort((a, b) => (hasImageCap(b.m) ? 1 : 0) - (hasImageCap(a.m) ? 1 : 0)
       || a.i - b.i);
@@ -2336,7 +2439,7 @@ function sortPoolBy(mode) {
   } else {
     return;
   }
-  modelPoolDraft = indexed.map(x => x.m);
+  setCurrentPoolItems(indexed.map(x => x.m));
   renderResourcePool();
   toast(mode === "image"
     ? "已按图形能力优先排序，保存全部配置后生效"
@@ -2351,7 +2454,7 @@ function resetPoolSort() {
 // 动态调整是运行时视图：用 overview 算出的顺序展示，但不改 modelPoolDraft。
 // 每个条目保留它在草稿里的下标，所有按钮仍然操作手工底座。
 function poolViewItems() {
-  const list = modelPoolDraft || [];
+  const list = currentPoolItems();
   const sel = $("pool-sort");
   if (!sel || sel.value !== "dynamic" || !(window.dynamicSortEnabled)) {
     return list.map((m, i) => ({m, i}));
@@ -2379,6 +2482,9 @@ function renderResourcePool() {
   const box = $("pool-list");
   const view = poolViewItems();
   $("pool-list-empty").style.display = view.length ? "none" : "";
+  const listTitle = $("pool-list-title");
+  if (listTitle) listTitle.textContent = poolCur < 0
+    ? "资源池（拖动调整模型顺序）" : currentPoolLabel() + " · 池内模型（拖动调整顺序）";
   box.innerHTML = view.map(({m, i}, pos) => {
     const provs = m.providers || [];
     // 只有一个供应商时不显示 ×：删掉它等于把模型打成"未指定供应商"，
@@ -2423,7 +2529,7 @@ function renderResourcePool() {
       </span>
     </div>`;
   }).join("");
-  renderChannelList();  // 供应商列表的模型列从资源池派生，池变动后同步刷新
+  renderChannelList();  // 供应商列表的模型列从 auto-router 池派生，池变动后同步刷新
 }
 
 let draggingPoolIndex = null;
@@ -2454,16 +2560,17 @@ function poolDrop(e, i) {
   e.preventDefault();
   const from = draggingPoolIndex;
   draggingPoolIndex = null;
-  if (from == null || from === i || !modelPoolDraft) return;
-  const [item] = modelPoolDraft.splice(from, 1);
-  modelPoolDraft.splice(i, 0, item);
+  const list = currentPoolItems();
+  if (from == null || from === i || !list) return;
+  const [item] = list.splice(from, 1);
+  list.splice(i, 0, item);
   resetPoolSort();
   renderResourcePool();
   toast("资源池顺序已调整，保存全部配置后生效");
 }
 
 function movePool(i, delta) {
-  const list = modelPoolDraft || [];
+  const list = currentPoolItems();
   const j = i + delta;
   if (j < 0 || j >= list.length) return;
   [list[i], list[j]] = [list[j], list[i]];
@@ -2473,7 +2580,8 @@ function movePool(i, delta) {
 }
 
 function togglePoolModel(i, checked) {
-  if (modelPoolDraft && modelPoolDraft[i]) modelPoolDraft[i].enabled = checked;
+  const list = currentPoolItems();
+  if (list && list[i]) list[i].enabled = checked;
 }
 
 const MODEL_CAP_LABEL = {text: "文本", image: "图形", audio: "音频", video: "视频"};
@@ -2493,20 +2601,22 @@ function capabilityBadges(m) {
 }
 
 function removeProvider(i, cid) {
-  if (!modelPoolDraft || !modelPoolDraft[i]) return;
-  const provs = modelPoolDraft[i].providers || [];
+  const list = currentPoolItems();
+  if (!list || !list[i]) return;
+  const provs = list[i].providers || [];
   if (provs.length <= 1) {
     // 兜底：不允许把模型剔成"未指定供应商"——那种状态既不可调用也不该出现在列表里
     toast("该模型只有一个供应商，移除后模型将不可用；请改用「移除」删除模型", true);
     return;
   }
-  modelPoolDraft[i].providers = provs.filter(c => c !== cid);
+  list[i].providers = provs.filter(c => c !== cid);
   renderResourcePool();
 }
 
 function removePoolModel(i) {
-  if (!modelPoolDraft) return;
-  modelPoolDraft.splice(i, 1);
+  const list = currentPoolItems();
+  if (!list) return;
+  list.splice(i, 1);
   renderResourcePool();
   toast("已从资源池移除，保存全部配置后生效");
 }
@@ -2566,18 +2676,18 @@ async function addProbedToPool() {
     .filter(x => x.checked).map(x => probeResults[parseInt(x.dataset.index)])
     .filter(Boolean);
   if (!picked.length) { toast("请先勾选要加入的模型", true); return; }
-  modelPoolDraft = modelPoolDraft || [];
+  const list = currentPoolItems();
   let added = 0, updated = 0;
   const fresh = [];
   picked.forEach(m => {
-    const found = modelPoolDraft.find(x => x.id === m.id);
+    const found = list.find(x => x.id === m.id);
     if (found) {
       found.providers = found.providers || [];
       if (!found.providers.includes(cid)) { found.providers.push(cid); updated++; }
       if (found.enabled === false) found.enabled = true;
     } else {
       const entry = {id: m.id, providers: [cid], enabled: true};
-      modelPoolDraft.push(entry);
+      list.push(entry);
       fresh.push(entry);
       added++;
     }
@@ -2606,6 +2716,12 @@ async function detectPoolCapabilities(item, force, notify) {
     });
     if (r.ok && Array.isArray(r.capabilities)) {
       item.capabilities = r.capabilities;
+      const meta = {capabilities: r.capabilities};
+      if (r.image_data_uri !== undefined) {
+        item.image_data_uri = r.image_data_uri;
+        meta.image_data_uri = r.image_data_uri;
+      }
+      syncModelMeta(item.id, meta);
       if (notify) {
         const label = r.capabilities.map(c => MODEL_CAP_LABEL[c] || c).join("/");
         toast(r.cached ? `能力已有记录，未重复探测：${label}`
@@ -2621,7 +2737,7 @@ async function detectPoolCapabilities(item, force, notify) {
 }
 
 function recheckPoolCapabilities(i) {
-  const item = modelPoolDraft && modelPoolDraft[i];
+  const item = currentPoolItems()[i];
   if (!item) return;
   detectPoolCapabilities(item, true, true).then(() => renderResourcePool());
 }
@@ -2666,8 +2782,9 @@ async function measureContextOne(model, cid, idx) {
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({model, cid, force: true}),
   });
-  const item = modelPoolDraft && modelPoolDraft[idx];
+  const item = currentPoolItems()[idx];
   if (item) {
+    const meta = {};
     item.context_probe = {
       context: r.context || null,
       source: r.source || (r.ok ? "preflight" : "unmeasured"),
@@ -2676,13 +2793,18 @@ async function measureContextOne(model, cid, idx) {
       checked_at: r.checked_at || Date.now() / 1000,
       cid: r.cid || cid,
     };
-    if (r.ok) item.context_length = r.context;
+    meta.context_probe = item.context_probe;
+    if (r.ok) {
+      item.context_length = r.context;
+      meta.context_length = r.context;
+    }
+    syncModelMeta(item.id, meta);
   }
   return r;
 }
 
 async function recheckContext(i) {
-  const item = modelPoolDraft && modelPoolDraft[i];
+  const item = currentPoolItems()[i];
   if (!item) return;
   const cid = (item.providers || [])[0];
   if (!cid) { toast("该模型未指定供应商，无法实测", true); return; }
@@ -2709,7 +2831,7 @@ async function probeAllContexts() {
     $("ctx-probe-msg").textContent = "正在停止，当前模型测完后结束...";
     return;
   }
-  const items = (modelPoolDraft || []).map((m, idx) => ({m, idx}))
+  const items = currentPoolItems().map((m, idx) => ({m, idx}))
     .filter(({m}) => (m.providers || []).length && m.enabled !== false);
   if (!items.length) { toast("资源池里没有可测的模型", true); return; }
   ctxProbing = true;
@@ -2740,14 +2862,18 @@ function buildConfigPayload() {
   const pfx = $("cfg-pfx").value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
   const mhRate = parseFloat($("cfg-mh-min-rate").value);
   const [host, portStr] = $("cfg-hostport").value.split(":");
-  autoRouterDraft = {
-    enabled: $("cfg-auto-enabled").value === "true",
-    id: $("cfg-auto-id").value.trim() || "auto-router",
-    strategy: $("cfg-auto-strategy").value,
-    rotation_scope: $("cfg-auto-scope").value,
-    affinity_window: Math.max(0, parseFloat($("cfg-auto-affinity").value) || 0) * 60,
-    candidates: parseAutoCandidates($("cfg-auto-candidates").value),
-  };
+  collectVPoolSettings();
+  const allPools = autoPoolsDraft || [];
+  const builtinPool = Object.assign({}, allPools[0] || BUILTIN_POOL_DEFAULT);
+  builtinPool.id = builtinPool.id || "auto-router";
+  delete builtinPool.builtin;
+  builtinPool.candidates = poolCandidatesToConfig(builtinPool.candidates);
+  const customPools = allPools.slice(1).map(p => {
+    const q = Object.assign({}, p);
+    delete q.builtin;
+    q.candidates = poolCandidatesToConfig(q.candidates);
+    return q;
+  });
   return {
     host: (host || "127.0.0.1").trim(),
     port: parseInt(portStr || "8090") || 8090,
@@ -2772,8 +2898,8 @@ function buildConfigPayload() {
     },
     channels: channelsDraft || [],
     model_pool: modelPoolDraft || [],
-    auto_router: autoRouterDraft,
-    auto_pools: collectAutoPools(),
+    auto_router: builtinPool,
+    auto_pools: customPools,
     health_check: {
       enabled: $("cfg-hc-enabled").value === "true",
       interval: Math.max(10, parseInt($("cfg-hc-interval").value) || 30),

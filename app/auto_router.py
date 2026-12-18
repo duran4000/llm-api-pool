@@ -20,7 +20,7 @@ import threading
 
 from common import MODEL_CID_SEP
 from dynamic_rank import (DYNAMIC_RANKER, SINK_STATES, build_entry, is_preferred,
-                          preferred_pairs_first, preferred_rank)
+                          normalize_preferred, preferred_pairs_first, preferred_rank)
 
 DEFAULT_ID = "auto-router"
 # 同一会话钉住（模型，供应商）的时长。默认 10 分钟：连续对话中用户读回复、
@@ -105,6 +105,11 @@ class AutoRouter:
             window = DEFAULT_AFFINITY_WINDOW
         self.affinity_window = max(0.0, min(86400.0, window))
         self.candidates = self._normalize_candidates(raw.get("candidates") if raw else None)
+        # 每个池自己的优先模型名单：None = 回退顶层 dynamic_sort.preferred_models，
+        # 显式 [] = 该池不使用优先模型。与全局名单共用一套归一化与比较口径。
+        self.preferred_models = (normalize_preferred(raw.get("preferred_models"))
+                                 if raw is not None
+                                 and raw.get("preferred_models") is not None else None)
         self._lock = threading.Lock()
         self._cursor = 0
         self._client_cursors = {}
@@ -237,14 +242,21 @@ class AutoRouter:
         return (-(rate if rate is not None else 100.0), latency)
 
     def _rank_config(self):
-        """优先模型名单来自 dynamic_sort，即使动态排序关闭也读得到。"""
+        """动态排序配置 + 本池优先名单；动态排序关闭时也要读得到优先名单。
+
+        池级 preferred_models 为 None 时沿用顶层 dynamic_sort 的名单（老配置行为），
+        配了（含显式空列表）就用池自己的——每个资源池可以分别优先用完自己的套餐。
+        """
+        cfg = {}
         ranker = getattr(self.pool, "dynamic_ranker", None)
         if ranker is not None:
             try:
-                return ranker.current_config()
+                cfg = dict(ranker.current_config())
             except Exception:  # noqa: BLE001 配置异常不该挡住选路
                 pass
-        return {}
+        if self.preferred_models is not None:
+            cfg["preferred_models"] = list(self.preferred_models)
+        return cfg
 
     def ordered_entries(self, client_ip="", body=None, trace=None):
         """返回本轮候选 [(模型, Adapter), ...]；跟随候选顺序可自动轮换。
@@ -259,11 +271,14 @@ class AutoRouter:
         ranker = getattr(self.pool, "dynamic_ranker", None)
         dynamic = (self.strategy == "dynamic"
                    or bool(ranker is not None and ranker.enabled))
+        cfg = self._rank_config()
         ranked_entries = None
         if ranker is not None and dynamic:
             inputs = [build_entry(self.pool, model, adapter, i, body)
                       for i, (model, adapter) in enumerate(entries)]
-            ordered, info = ranker.rank(inputs, force=self.strategy == "dynamic")
+            # 五层排序里的「优先模型」层也用本池名单，别用全局那份串台。
+            ordered, info = ranker.rank(inputs, force=self.strategy == "dynamic",
+                                        config_override=cfg)
             ranked_entries = [(e["model"], e["_adapter"]) for e in ordered]
             if trace is not None:
                 trace["dynamic"] = info.get("dynamic") or {}
@@ -278,7 +293,6 @@ class AutoRouter:
                 # 只按供应商质量重排起点后的局部顺序，保留「轮换」语义
                 result.sort(key=lambda x: self._score(x[1]))
         # 优先模型独立于动态开关：关闭动态排序时也在手工/轮换顺序内提前。
-        cfg = self._rank_config()
         chosen = preferred_pairs_first(result, cfg)
         if trace is not None and chosen:
             # 动态排序本身已把优先模型排到队首时，这里的提前动作是空操作；
@@ -382,6 +396,8 @@ class AutoRouter:
             "id": self.id,
             "strategy": self.strategy,
             "rotation_scope": self.rotation_scope,
+            "preferred_models": (list(self.preferred_models)
+                                 if self.preferred_models is not None else None),
             "candidates": [{"model": m, "providers": p} for m, p in specs],
             "candidate_count": len(self._entries()),  # 只读，不推进 round_robin 游标
             "owned_by": "llm-api-pool",

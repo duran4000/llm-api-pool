@@ -339,14 +339,27 @@ class ModelHealth:
             return {}
         wanted = set(models or []) if models else None
         targets = []
-        for mid, item in (pool.model_pool or {}).items():
-            if not isinstance(item, dict):
-                continue
+        seen = set()
+
+        def add_target(mid, providers):
             mid = str(mid)
             if wanted and mid not in wanted:
-                continue
-            for cid in (item.get("providers") or []):
-                targets.append((mid, str(cid)))
+                return
+            for cid in (providers or []):
+                key = (mid, str(cid))
+                if key in seen:
+                    continue
+                seen.add(key)
+                targets.append(key)
+
+        for mid, item in (pool.model_pool or {}).items():
+            if isinstance(item, dict):
+                add_target(mid, item.get("providers"))
+        # 虚拟池候选（如 coding-plan 的 MiniMax-M4）可能不在 auto-router 池里，
+        # 只扫 model_pool 会让它们永远停在「未检测 / 模型可用 --」。
+        for vr in pool.virtual_routers():
+            for mid, providers in vr._candidate_specs():
+                add_target(mid, providers)
         if not targets:
             return {}
 

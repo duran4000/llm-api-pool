@@ -58,6 +58,7 @@
     "strategy": "priority",
     "rotation_scope": "client",
     "affinity_window": 600,
+    "preferred_models": null,
     "candidates": []
   },
   "auto_pools": [
@@ -67,6 +68,7 @@
       "strategy": "priority",
       "rotation_scope": "client",
       "affinity_window": 600,
+      "preferred_models": null,
       "candidates": [
         {"model": "deepseek-chat", "providers": ["deepseek"]}
       ]

@@ -30,7 +30,8 @@ from pathlib import Path
 from admin_auth import (COOKIE_NAME, verify_credentials, verify_session,
                         session_cookie, clear_cookie, describe as describe_auth,
                         client_in_networks, list_networks)
-from config_editor import validate_config, merge_secrets, save_config, mask_config
+from config_editor import (validate_config, merge_secrets, save_config,
+                           mask_config, model_metadata_targets)
 from model_probe import probe_channel
 from capability_probe import CAPABILITY_PROBE
 from context_probe import measure_context
@@ -228,27 +229,33 @@ def admin_overview(request: Request):
         return runtime.get(cid, {}).get("state", "unknown")
 
     cfg_pool = request.app.state.config.get("model_pool") or []
-    pool_models = []
-    for m in cfg_pool:
-        if not isinstance(m, dict) or not m.get("id") or m.get("enabled", True) is False:
-            continue
-        providers = list(dict.fromkeys(m.get("providers") or []))
+
+    def _model_row(mid, providers, meta, enabled=True):
+        providers = list(dict.fromkeys(providers or []))
         states = {cid: _provider_state(cid) for cid in providers}
-        pool_models.append({
-            "id": m["id"],
+        return {
+            "id": mid,
             "providers": providers,                      # 配置登记，恒定保留
             "available_providers": [cid for cid, s in states.items() if s == "ok"],
             "provider_states": states,
-            "enabled": m.get("enabled", True),
+            "enabled": enabled,
             # 能力标签以配置为准；原先漏带导致总览页一律回退显示「文本」，
             # 而供应商配置页读的是完整配置，两处口径不一致。
-            "capabilities": m.get("capabilities"),
-            "image_data_uri": m.get("image_data_uri"),
-            "multimodal": m.get("multimodal"),
-            "context_length": m.get("context_length"),
-            "context_probe": m.get("context_probe"),
-            "model_health": (mh.by_model(m["id"]) if mh is not None else []),
-        })
+            "capabilities": meta.get("capabilities"),
+            "image_data_uri": meta.get("image_data_uri"),
+            "multimodal": meta.get("multimodal"),
+            "context_length": meta.get("context_length"),
+            "context_probe": meta.get("context_probe"),
+            "model_health": (mh.by_model(mid) if mh is not None else []),
+        }
+
+    real_pool_models = []
+    for m in cfg_pool:
+        if not isinstance(m, dict) or not m.get("id") or m.get("enabled", True) is False:
+            continue
+        real_pool_models.append(_model_row(m["id"], m.get("providers"), m,
+                                           m.get("enabled", True)))
+    pool_models = real_pool_models
 
     # 动态运行时视图：与真实选路共用 DynamicRanker.preview，只在内存里算，
     # 绝不回写 model_pool 草稿；关掉开关页面立刻回到手工顺序。
@@ -291,6 +298,48 @@ def admin_overview(request: Request):
         })
     pool_models = virtual_rows + pool_models
 
+    # 总览按资源池分组带出全部池内模型。原先只把虚拟池压成一个摘要行，
+    # 自定义池里登记、但不在 auto-router 池的模型（如 MiniMax-M4）在总览看不到。
+    # 内置 auto-router 候选留空时取的就是 auto-router 池全部模型，再单列一份
+    # 会与它逐行重复；这里只保留内置池一组，标成 auto-router。
+    pool_views = []
+    ar_cfg = request.app.state.config.get("auto_router") or {}
+    virtual_configs = [(str(ar_cfg.get("id") or "auto-router"), ar_cfg, True)]
+    virtual_configs += [
+        (str(p.get("id") or ""), p, False)
+        for p in (request.app.state.config.get("auto_pools") or [])
+        if isinstance(p, dict)
+    ]
+    for pid, vcfg, builtin in virtual_configs:
+        if not pid:
+            continue
+        metas = {}
+        for c in (vcfg.get("candidates") or []):
+            if isinstance(c, dict) and c.get("model"):
+                metas[str(c["model"])] = c
+        specs = [(str(c["model"]), c.get("providers") or [])
+                 for c in (vcfg.get("candidates") or [])
+                 if isinstance(c, dict) and c.get("model")]
+        if not specs:  # 候选留空 = 用 auto-router 池全部模型，按池内顺序
+            specs = [(mid, list(item.get("providers") or []))
+                     for mid, item in (getattr(pool, "model_pool", {}) or {}).items()]
+        rows = []
+        for mid, provs in specs:
+            meta = metas.get(mid) or next(
+                (m for m in cfg_pool if isinstance(m, dict)
+                 and str(m.get("id")) == mid), {})
+            row = _model_row(mid, provs, meta, True)
+            row["virtual_pool"] = pid
+            rows.append(row)
+        pool_views.append({
+            "id": pid,
+            "label": pid,
+            "builtin": builtin, "virtual": True,
+            "enabled": vcfg.get("enabled", True),
+            "strategy": vcfg.get("strategy") or "priority",
+            "rows": rows,
+        })
+
     ledger = getattr(request.app.state, "token_ledger", None)
     token_history = ledger.snapshot() if ledger is not None else {
         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
@@ -306,6 +355,7 @@ def admin_overview(request: Request):
                  "prefer_official": pool.prefer_official,
                  "same_channel_retries": getattr(pool, "same_channel_retries", 1)},
         "model_pool": pool_models,
+        "pool_views": pool_views,
         "provider_runtime": runtime,
         "auto_router": router.describe(),
         "auto_pools": [r.describe() for r in pool.auto_pools],
@@ -544,22 +594,19 @@ async def admin_pool_capabilities(request: Request):
                              "detail": "通道 %r 不支持模型 %r" % (cid, model)})
     result = CAPABILITY_PROBE.detect(adapter, model, cid,
                                      force=bool(data.get("force")))
-    # 探测结果立即落盘，避免「重测完刷新就没了」。以磁盘配置为准，
-    # 只改这一个 model_pool 条目的 capabilities，不覆盖页面其它草稿。
+    # 探测结果立即落盘，避免「重测完刷新就没了」。以磁盘配置为准，只改这一个
+    # 模型在默认池和所有虚拟池里的条目，不覆盖页面其它草稿。
     if result.get("ok") and data.get("persist"):
         try:
             from app import load_config
             path = request.app.state.config_path
             disk_cfg = load_config(path) or request.app.state.config
-            hit = False
-            for entry in disk_cfg.get("model_pool") or []:
-                if str(entry.get("id") or "").strip() == model:
-                    entry["capabilities"] = list(result["capabilities"])
-                    if result.get("image_data_uri") is not None:
-                        entry["image_data_uri"] = bool(result["image_data_uri"])
-                    hit = True
-                    break
-            if hit:
+            targets = model_metadata_targets(disk_cfg, model)
+            for target in targets:
+                target["capabilities"] = list(result["capabilities"])
+                if result.get("image_data_uri") is not None:
+                    target["image_data_uri"] = bool(result["image_data_uri"])
+            if targets:
                 cfg, errors, _ = validate_config(disk_cfg, old_cfg=disk_cfg)
                 if errors:
                     result["persist_error"] = "；".join(errors[:3])
@@ -568,7 +615,7 @@ async def admin_pool_capabilities(request: Request):
                     request.app.state.apply_config(cfg, app=request.app)
                     result["persisted"] = True
             else:
-                result["persist_error"] = "模型未在资源池中登记"
+                result["persist_error"] = "模型未在资源池或虚拟池中登记"
         except Exception as e:  # noqa: BLE001
             result["persist_error"] = "写回配置失败：%s" % str(e)[:120]
     return JSONResponse(result)
@@ -604,9 +651,7 @@ async def admin_pool_context_probe(request: Request):
 
     force = bool(data.get("force", True))
     if not force:
-        for entry in request.app.state.config.get("model_pool") or []:
-            if str(entry.get("id") or "").strip() != model:
-                continue
+        for entry in model_metadata_targets(request.app.state.config, model):
             probe = entry.get("context_probe") or {}
             checked = probe.get("checked_at") or 0
             if isinstance(checked, (int, float)) and time.time() - checked < 3600:
@@ -621,33 +666,32 @@ async def admin_pool_context_probe(request: Request):
 
     result = measure_context(adapter, model)
     result["cached"] = False
-    # 以磁盘配置为准，只改这一个 model_pool 条目，不覆盖页面其它未保存草稿。
+    # 以磁盘配置为准，只改这一个模型在默认池和所有虚拟池里的条目，
+    # 不覆盖页面其它未保存草稿。
     try:
         from app import load_config
         path = request.app.state.config_path
         disk_cfg = load_config(path) or request.app.state.config
-        hit = False
-        for entry in disk_cfg.get("model_pool") or []:
-            if str(entry.get("id") or "").strip() != model:
-                continue
+        targets = model_metadata_targets(disk_cfg, model)
+        if targets:
             method = result.get("method") or ""
             source = (("provider-meta" if method == "provider-meta" else "preflight")
                       if result.get("ok") else "unmeasured")
             result["source"] = source
-            entry["context_probe"] = {
+            probe = {
                 "context": result.get("context"),
                 "source": source,
-                "method": result.get("method") or "",
+                "method": method,
                 "detail": result.get("detail") or "",
                 "checked_at": result.get("checked_at"),
                 "cid": cid,
             }
-            if result.get("ok"):
-                entry["context_length"] = result["context"]
-            hit = True
-            break
-        if not hit:
-            result["persist_error"] = "模型未在资源池中登记（先保存配置）"
+            for target in targets:
+                target["context_probe"] = dict(probe)
+                if result.get("ok"):
+                    target["context_length"] = result["context"]
+        if not targets:
+            result["persist_error"] = "模型未在资源池或虚拟池中登记（先保存配置）"
         else:
             cfg, errors, _ = validate_config(disk_cfg, old_cfg=disk_cfg)
             if errors:

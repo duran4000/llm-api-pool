@@ -79,6 +79,11 @@ def _norm_preferred(raw):
     return out
 
 
+def normalize_preferred(raw):
+    """公开别名：配置校验与虚拟池共用同一套优先名单归一化口径。"""
+    return _norm_preferred(raw)
+
+
 def is_preferred(model, cid="", cfg=None):
     """是否命中优先名单。带 @供应商 的只认那一对；不带 @ 的认所有供应商。"""
     wanted = _norm_preferred((cfg or {}).get("preferred_models"))
@@ -440,14 +445,19 @@ class DynamicRanker:
             rank.get(entry_key(e), len(rank) + int(e.get("index") or 0)),
             int(e.get("index") or 0)))
 
-    def rank(self, entries, now=None, force=False, scope=""):
+    def rank(self, entries, now=None, force=False, scope="", config_override=None):
         """给真实选路用：冷却/安静时段内沿用上轮顺序，不重算指标。
 
         force=True 用于 auto_router.strategy="dynamic"：即使总开关没开也按动态排。
         scope 隔离不同候选集合（虚拟 auto / 某个具体模型 / 管理页预览）。
+        config_override 让每个虚拟池注入自己的优先名单（其余层数仍用全局配置）。
         """
         items = list(entries or [])
         cfg = self.current_config()
+        if config_override is not None:
+            cfg = dict(cfg)
+            if "preferred_models" in config_override:
+                cfg["preferred_models"] = list(config_override["preferred_models"] or [])
         if (not cfg["enabled"] and not force) or len(items) <= 1:
             return items, {"dynamic": {"enabled": False, "order": "manual"}}
         now = time.time() if now is None else float(now)
