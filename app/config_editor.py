@@ -360,8 +360,10 @@ def _validate_model_pool(raw_mp, channel_ids, errors, warnings):
 def _clean_virtual_meta(item, label, warnings):
     """虚拟池候选项的展示元数据（能力/上下文），口径与 model_pool 一致。
 
-    这些字段只给管理页渲染标签用，不参与选路；不随配置落盘的话，自定义池里
-    登记、但没进 auto-router 池的模型一保存就丢掉「图形 / 实测窗口」标签。
+    这些字段既给管理页渲染标签，也被选路当作模态判据（ChannelPool 的
+    model_capabilities / model_supports_data_uri_image 会合并各候选的值）；
+    不随配置落盘的话，自定义池里登记、但没进 auto-router 池的模型一保存
+    就丢掉「图形 / 实测窗口」标签。
     """
     out = {}
     raw_caps = item.get("capabilities")

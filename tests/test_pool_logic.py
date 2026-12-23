@@ -309,6 +309,50 @@ def main():
     check("空供应商条目不进白名单", ids_p8 == [], ids_p8)
     check("空供应商条目无可用通道", not p8.available("deepseek-chat"), p8.available("deepseek-chat"))
 
+    print("== S11 半开探针在非熔断失败后归还（2026-12-22 MiniMax-M4 卡半开） ==")
+    # 场景：HALF_OPEN 仅放行 1 个探针；探针请求收到的是「请求自身问题」4xx
+    # （UPSTREAM_REJECTED）→ 不该记熔断，也不该把唯一名额占死，否则通道永久卡在
+    # HALF_OPEN：选路一直显示「熔断中」，再也没有请求能来探活恢复。
+    p = ChannelPool([FakeAdapter("a", 1, fail_kind=UPSTREAM_REJECTED, fail_times=99)],
+                    fail_threshold=1, cooldown=5)
+    run_chain(p, {"model": "m1"})  # 先让 a 失败一次？REJECTED 不计熔断，手动建开态
+    p._breakers["a"].record_failure()  # 直接推到 open
+    check("S11 进入 open", p._breakers["a"].snapshot()["state"] == "open")
+    with p._breakers["a"].lock:
+        p._breakers["a"].open_until = time.time() - 1
+    check("S11 冷却到期翻 half_open",
+          p._breakers["a"].snapshot()["state"] == "half_open")
+    check("S11 探针名额可用", p.breaker_allow("a") is True)
+    check("S11 名额已占满", p.breaker_allow("a") is False)
+    # 模拟这次探针请求失败是 4xx：pool.record_failure 判定不计熔断
+    should_switch = p.record_failure(p.adapters[0], UpstreamError(UPSTREAM_REJECTED, "bad param", status=400))
+    check("S11 4xx 不切通道", should_switch is False, should_switch)
+    check("S11 探针归还后名额可用（不卡半开）", p.breaker_allow("a") is True,
+          p._breakers["a"].snapshot())
+    # 反向对照：真上游故障（计熔断）不归还、直接回 open 或保持占额
+    p2 = ChannelPool([FakeAdapter("a", 1)], fail_threshold=1, cooldown=5)
+    p2._breakers["a"].record_failure()
+    with p2._breakers["a"].lock:
+        p2._breakers["a"].open_until = time.time() - 1
+    check("S11b 探针消耗", p2.breaker_allow("a") is True)
+    p2.record_failure(p2.adapters[0], UpstreamError(UPSTREAM_UNAVAILABLE, "boom"))
+    check("S11b 上游故障重开 open",
+          p2._breakers["a"].snapshot()["state"] == "open", p2._breakers["a"].snapshot())
+    # 页面/请求历史文案：half_open 被占名额说「半开探测中」，open 才说「熔断中」
+    p3 = ChannelPool([FakeAdapter("a", 1)], fail_threshold=1, cooldown=5,
+                     model_pool=[{"id": "m1", "providers": ["a"], "enabled": True}],
+                     auto_router_config={"enabled": True, "id": "auto-router",
+                                         "strategy": "priority", "candidates": []})
+    p3._breakers["a"].record_failure()
+    reason_open = p3.auto_router._breaker_skip_reason("a")
+    with p3._breakers["a"].lock:
+        p3._breakers["a"].open_until = time.time() - 1
+    p3.auto_router._breaker_peek("a")  # 触发翻半开（只读）
+    p3.breaker_allow("a")  # 占掉唯一探针
+    reason_half = p3.auto_router._breaker_skip_reason("a")
+    check("S11c open 文案=熔断中", reason_open == "熔断中", reason_open)
+    check("S11c 半开占额文案=半开探测中", reason_half == "半开探测中", reason_half)
+
     print("\n=== %d passed, %d failed ===" % (PASS, FAIL))
     return 1 if FAIL else 0
 

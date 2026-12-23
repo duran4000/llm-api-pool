@@ -101,6 +101,34 @@ def test_process_lookup_and_cache():
         co.psutil = real
 
 
+def test_force_refresh_on_cache_miss():
+    """TTL 快照里查不到的新连接，要强制重扫一次，而不是直接判 unknown。
+
+    复现: 20:09:59 那条 coding-plan 记录 caller='-'，同一时刻相邻请求
+    都识别出了 Trae CN.exe。原因是 0.75s 快照里没有新连接端口，
+    旧逻辑查不到就返回 unknown。"""
+    real = co.psutil
+    fake = FakePsutil([])
+    co.psutil = fake
+    try:
+        resolver = co.OriginResolver(ttl=60)
+        first = resolver.resolve("127.0.0.1", 54321, 8090)
+        check("首查未命中且连接表为空时仍 unknown",
+              first == {"name": "-", "kind": "unknown"}, first)
+        # 连接此时才出现（真实场景：请求刚进来、连接刚建立）
+        fake.conns.append(conn("127.0.0.1", 54321, 8090))
+        got = resolver.resolve("127.0.0.1", 54321, 8090)
+        check("TTL 内新连接强制重扫后命中进程名",
+              got == {"name": "curl.exe", "kind": "process", "pid": 4242}, got)
+        before = fake.calls
+        resolver.resolve("127.0.0.1", 54321, 8090)
+        check("命中后仍走缓存不重复枚举", fake.calls == before, fake.calls)
+        check("强制重扫后仍不误认别的端口",
+              resolver.resolve("127.0.0.1", 55555, 8090)["kind"] == "unknown")
+    finally:
+        co.psutil = real
+
+
 def test_missing_psutil():
     real = co.psutil
     co.psutil = None
@@ -114,6 +142,7 @@ def test_missing_psutil():
 if __name__ == "__main__":
     test_external_and_loopback()
     test_process_lookup_and_cache()
+    test_force_refresh_on_cache_miss()
     test_missing_psutil()
     print("\n结果: %d PASS, %d FAIL" % (PASS, FAIL))
     sys.exit(1 if FAIL else 0)

@@ -43,16 +43,45 @@ def test_should_heal():
 def test_probe_timeout():
     src = (ROOT / "tray.py").read_text(encoding="utf-8")
     check("状态探测超时常量为 1.5s", "PROBE_TIMEOUT = 1.5" in src)
+    # 原来 4 处：explorer 变更那处改走 _readd_icon()（用缓存的 _last_tip，不重复探测），
+    # 刷新循环下一轮仍会用放宽超时补一次状态，所以阈值改为 3。
     check("状态探测点已用放宽超时",
-          src.count("port_listening(timeout=PROBE_TIMEOUT)") >= 4,
+          src.count("port_listening(timeout=PROBE_TIMEOUT)") >= 3,
           "实际 %d 处" % src.count("port_listening(timeout=PROBE_TIMEOUT)"))
     check("启停内部轮询仍用 0.4s", "def port_listening(timeout=0.4)" in src)
     check("自愈前确认 healthz", "health_ok, _ = self.service.health()" in src)
     check("自愈前确认进程存活", "proc.poll() is None" in src)
 
 
+def test_icon_readd():
+    """2026-12-22 托盘图标丢失：explorer 重启后重注册失效，之后没人补。
+
+    根因两条：① `_explorer_pid()` 取快照里第一个 explorer.exe，多 explorer
+    并存时拿到不是 shell 的那个（19:50 后 15108 与真 shell 444340 并存），
+    真 shell 再变也检测不到；② 只靠 PID 变化触发重注册，NIM_ADD 失败又
+    不看返回值，一次没注册上就永久消失。
+    """
+    src = (ROOT / "tray.py").read_text(encoding="utf-8")
+    check("有 _icon_present 探测（Shell_NotifyIconGetRect）",
+          "def _icon_present(self)" in src and "Shell_NotifyIconGetRect" in src)
+    check("有 _readd_icon", "def _readd_icon(self)" in src)
+    check("_add_icon 检查返回值并在失败时先删再加",
+          "if not ok:" in src and "NIM_DELETE, ctypes.byref(nid)" in src
+          and "return bool(ok)" in src)
+    check("_explorer_pid 优先用 Shell_TrayWnd 宿主",
+          'FindWindowW("Shell_TrayWnd"' in src)
+    check("快照扫描降级为兜底", "def _first_explorer_pid(self)" in src)
+    check("收到 TaskbarCreated 重新注册",
+          "RegisterWindowMessageW(\"TaskbarCreated\")" in src
+          and "if self._taskbar_msg and msg == self._taskbar_msg:" in src)
+    check("刷新循环每轮校验图标仍在",
+          "if self.hwnd and not self._icon_present():" in src
+          and "icon_miss >= 2" in src)
+
+
 if __name__ == "__main__":
     test_should_heal()
     test_probe_timeout()
+    test_icon_readd()
     print("\n结果: %d PASS, %d FAIL" % (PASS, FAIL))
     sys.exit(1 if FAIL else 0)

@@ -368,6 +368,113 @@ def test_per_pool_preferred_models():
     check("显式清空的池不跟全局", d_none["chain"][0].cid == "a", d_none.get("chain"))
 
 
+def test_candidate_capabilities_used_for_modality():
+    print("== P11 虚拟池候选的实测能力参与模态选路 ==")
+    # 复现 2026-12-18：coding-plan 候选 MiniMax-M4 实测 capabilities=[text,image]，
+    # 但 model_pool 条目里还是旧的 [text]；带图请求被误判「缺图形」跳过。
+    img = [{"role": "user", "content": [
+        {"type": "text", "text": "hi"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+    ]}]
+    ar = {"enabled": False, "id": "auto-router", "strategy": "priority",
+          "candidates": []}
+    ap = [{"enabled": True, "id": "coding-plan", "strategy": "priority",
+           "candidates": [
+               {"model": "m1", "providers": ["a"],
+                "capabilities": ["text", "image"], "image_data_uri": True},
+               {"model": "m2", "providers": ["b"],
+                "capabilities": ["text", "image"], "image_data_uri": False},
+           ]}]
+    p = mk_pool(ar, ap)
+    cand = p.virtual_router("coding-plan").candidates[0]
+    check("候选自带能力在归一化后保留",
+          cand.get("capabilities") == ["text", "image"]
+          and cand.get("image_data_uri") is True, cand)
+    d = p.virtual_router("coding-plan").build_chain("vip", body={"messages": img})
+    check("候选实测支持图形时带图请求不被判缺图形",
+          d["chain_models"] == ["m1"], (d.get("chain_models"), d.get("routing")))
+    check("候选自带的图形能力是整个模型的事实（并集）",
+          p.model_capabilities("m1") == {"text", "image"}, p.model_capabilities("m1"))
+    check("内联图片按候选自己的 image_data_uri=false 跳过",
+          any(s["model"] == "m2" and "内联" in s["reason"]
+              for s in d["routing"]["skipped"]), d["routing"])
+
+    # 反向对照：两处都没图形能力（旧行为）时仍必须跳过，守卫没失效。
+    ap_plain = [{"enabled": True, "id": "plain", "strategy": "priority",
+                 "candidates": [{"model": "m1", "providers": ["a"]}]}]
+    p_plain = mk_pool(ar, ap_plain)
+    d_plain = p_plain.virtual_router("plain").build_chain(
+        "vip", body={"messages": img})
+    check("没登记图形能力的候选仍被跳过",
+          any("缺图形" in s["reason"] for s in d_plain["routing"]["skipped"]),
+          d_plain["routing"])
+
+    app_p = mk_app(p)
+    r = app_p.post("/v1/chat/completions", json={
+        "model": "coding-plan", "messages": img})
+    check("HTTP 端到端带图请求落到候选 m1@a",
+          r.status_code == 200 and r.headers.get("x-bridge-resolved-model") == "m1@a",
+          (r.status_code, r.headers.get("x-bridge-resolved-model"), r.text[:200]))
+
+
+def test_virtual_context_window_per_pool():
+    print("== P12 虚拟池对外窗口按本池候选自己的实测值取最小 ==")
+    # 复现 2026-12-18：coding-plan 候选都是 1048576，但 /v1/models 报 389120，
+    # 因为 min 取了整个 model_pool（含不在本池候选里的 dsv4.1-flash 389120）。
+    ar = {"enabled": False, "id": "auto-router", "strategy": "priority",
+          "candidates": []}
+    ap = [
+        {"enabled": True, "id": "coding-plan", "strategy": "priority",
+         "candidates": [
+             {"model": "m1", "providers": ["a"], "context_length": 1048576},
+             {"model": "m2", "providers": ["b"]},
+         ]},
+        {"enabled": True, "id": "tiny", "strategy": "priority",
+         "candidates": [{"model": "m1", "providers": ["a"]}]},
+    ]
+    p = ChannelPool([
+        MemAdapter("a", 1, ["m1", "m2"]),
+        MemAdapter("b", 2, ["m1", "m2"]),
+    ], model_pool=[
+        {"id": "m1", "providers": ["a"], "enabled": True, "context_length": 1048576},
+        {"id": "m2", "providers": ["b"], "enabled": True, "context_length": 1048576},
+        # 不在任何虚拟池候选里的模型，窗口很小也不能拖低虚拟池对外上报
+        {"id": "m3", "providers": ["a"], "enabled": True, "context_length": 389120},
+    ], auto_router_config=ar, auto_pools_config=ap, fail_threshold=3, cooldown=60)
+
+    cand = p.virtual_router("coding-plan").candidates[0]
+    check("候选自带实测窗口归一化后保留",
+          cand.get("context_length") == 1048576, cand)
+
+    by_id = {m["id"]: m for m in aggregate_models(p)}
+    check("虚拟池窗口取本池候选最小（缺候选值的回退资源池条目）",
+          by_id["coding-plan"].get("context_length") == 1048576,
+          by_id["coding-plan"])
+    check("不在候选里的低窗口模型不参与该池最小值",
+          by_id["coding-plan"].get("context_length") != 389120,
+          by_id["coding-plan"])
+    check("另一池仍按自己的候选算",
+          by_id["tiny"].get("context_length") == 1048576, by_id["tiny"])
+
+    # 反向对照：候选自己写的窗口确实参与最小值（不是永远回退资源池条目）
+    ap2 = [{"enabled": True, "id": "cand-win", "strategy": "priority",
+            "candidates": [
+                {"model": "m1", "providers": ["a"], "context_length": 131072},
+                {"model": "m2", "providers": ["b"], "context_length": 1048576},
+            ]}]
+    p2 = mk_pool(ar, ap2)
+    by2 = {m["id"]: m for m in aggregate_models(p2)}
+    check("候选自带窗口优先于资源池条目（取最小 131072）",
+          by2["cand-win"].get("context_length") == 131072, by2["cand-win"])
+
+    # 无任何实测值时不瞎报窗口
+    p3 = mk_pool(ar, [{"enabled": True, "id": "no-ctx", "strategy": "priority",
+                       "candidates": [{"model": "m1", "providers": ["a"]}]}])
+    by3 = {m["id"]: m for m in aggregate_models(p3)}
+    check("全无实测窗口时虚拟池不报 context_length",
+          "context_length" not in by3["no-ctx"], by3["no-ctx"])
+
+
 def test_snapshot():
     print("== P8 状态快照含所有池 ==")
     ar = {"enabled": True, "id": "auto-router", "strategy": "priority",
@@ -480,6 +587,8 @@ def main():
     test_http_end_to_end()
     test_virtual_conflict_and_legacy()
     test_per_pool_preferred_models()
+    test_candidate_capabilities_used_for_modality()
+    test_virtual_context_window_per_pool()
     test_snapshot()
     test_admin_ui_unified()
     print("\n=== %d passed, %d failed ===" % (PASS, FAIL))

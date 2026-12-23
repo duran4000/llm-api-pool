@@ -328,6 +328,12 @@ async def _attempt_candidates(pool, planner, call_body, body, is_virtual, forced
                     chat_kwargs["origin"] = origin
                 result, out_model, usage = await run_in_threadpool(
                     adapter.chat, attempt_body, **chat_kwargs)
+            except asyncio.CancelledError:
+                # 客户端提前断开/任务取消：请求没结算，归还半开探针名额，
+                # 否则 HALF_OPEN 通道会被这次取消永久占死，再也无法探活恢复。
+                if hasattr(pool, "release_probe"):
+                    pool.release_probe(cid)
+                raise
             except Exception as exc:  # noqa: BLE001 上游/适配器异常统一分类处置
                 latency = time.time() - t0
                 action, uexc, _ = _handle_attempt_failure(
@@ -903,6 +909,9 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
                     "zhanlu SSE disconnect: stream_id=%s sid=%s model=%s elapsed=%.1fs"
                     " -> cancel chat + abort",
                     stream_id, session_id[0], attempt_model, time.time() - t0)
+                # 客户端断开：本请求没有结算，归还半开探针（对应 breaker_allow 消耗）。
+                if hasattr(pool, "release_probe"):
+                    pool.release_probe(cid)
                 chat_task.cancel()
                 # 仅取消 asyncio 包装不够：线程池里的 adapter.chat 仍在等 zl.exe，
                 # Kilo 已下发的命令会继续跑，与用户重试的新命令并行。用 sid 调
@@ -1089,6 +1098,31 @@ def aggregate_models(pool) -> list:
     return _virtual_model_entries(pool) + merged
 
 
+def _router_context_min(pool, router, specs):
+    """该虚拟池候选自己的实测窗口最小值；没有任何实测值返回 None。
+
+    只看本池候选：候选自带 context_length 优先，缺失时回退资源池条目。
+    不能拿整个 model_pool 的最小值——不在本池候选里的模型（如只属于
+    mobilework 的 389120 窗口）会把 coding-plan 的 1048576 拖低，
+    客户端据此算压缩点会远早于真实窗口。
+    """
+    pool_map = getattr(pool, "model_pool", {}) or {}
+    cand_ctx = {}
+    for c in (getattr(router, "candidates", None) or []):
+        if isinstance(c, dict) and c.get("model") and c.get("context_length"):
+            cand_ctx[str(c.get("model"))] = c.get("context_length")
+    measured = []
+    for model, _provs in specs or []:
+        v = cand_ctx.get(str(model))
+        if not v:
+            item = pool_map.get(model)
+            if isinstance(item, dict):
+                v = item.get("context_length")
+        if isinstance(v, int) and v > 0:
+            measured.append(v)
+    return min(measured) if measured else None
+
+
 def _virtual_model_entries(pool):
     """全部启用的虚拟地址池对外描述（内置 auto_router + 自定义池）。"""
     routers = getattr(pool, "virtual_routers", None)
@@ -1097,10 +1131,6 @@ def _virtual_model_entries(pool):
         # 兼容未挂载 virtual_routers 的老池对象
         legacy = getattr(pool, "auto_router", None)
         routers = [legacy] if legacy is not None else []
-    # 虚拟池可能落到池中任一模型；对外报实测窗口最小值才不会误导客户端。
-    measured = [int(x["context_length"]) for x in (getattr(pool, "model_pool", {}) or {}).values()
-                if isinstance(x, dict) and str(x.get("context_length") or "").isdigit()]
-    min_ctx = min(measured) if measured else None
     out = []
     seen = set()
     for router in routers:
@@ -1122,6 +1152,8 @@ def _virtual_model_entries(pool):
             "virtual": True,
             "description": "虚拟地址池：按该池策略从登记模型中挑选/轮换真实模型",
         }
+        # 虚拟池可能落到本池任一候选；对外报本池候选实测窗口最小值才不会误导客户端。
+        min_ctx = _router_context_min(pool, router, specs)
         if min_ctx is not None:
             entry["context_length"] = min_ctx
             entry["context_source"] = "measured-min"

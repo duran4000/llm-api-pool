@@ -116,7 +116,13 @@ class AutoRouter:
 
     @staticmethod
     def _normalize_candidates(raw):
-        """候选项归一化为 [{"model": str, "providers": [cid, ...]}]。"""
+        """候选项归一化为 [{"model": str, "providers": [cid, ...], ...}]。
+
+        候选自己的模态元数据（capabilities / image_data_uri）与实测窗口
+        （context_length）一并保留：同一模型的这些值在资源池条目与虚拟池
+        候选各存一份，选路时由 ChannelPool.model_capabilities() 合并，
+        对外 /v1/models 也按每池候选自己的窗口算最小值，丢掉这份会读到旧值。
+        """
         if not isinstance(raw, list):
             return []
         out = []
@@ -135,8 +141,29 @@ class AutoRouter:
                 cid = str(cid).strip()
                 if cid and cid not in clean:
                     clean.append(cid)
+            cand = {"model": model, "providers": clean}
+            caps = item.get("capabilities")
+            if isinstance(caps, str):
+                caps = caps.replace("，", ",").split(",")
+            if isinstance(caps, list):
+                norm = []
+                for c in caps:
+                    name = str(c or "").strip().lower()
+                    if name and name not in norm:
+                        norm.append(name)
+                if norm:
+                    cand["capabilities"] = norm
+            if "image_data_uri" in item:
+                cand["image_data_uri"] = item.get("image_data_uri") is not False
+            if "context_length" in item:
+                try:
+                    ctx = int(item.get("context_length"))
+                except (TypeError, ValueError):
+                    ctx = 0
+                if 1024 <= ctx <= 50_000_000:
+                    cand["context_length"] = ctx
             seen.add(model)
-            out.append({"model": model, "providers": clean})
+            out.append(cand)
         return out
 
     # ---------------------------------------------------------------- 查询
@@ -155,6 +182,17 @@ class AutoRouter:
         """只读判断熔断是否放行（不消耗半开探针，避免提前占用名额）。"""
         b = self.pool._breakers.get(cid)
         return b.peek() if b is not None else True
+
+    def _breaker_skip_reason(self, cid) -> str:
+        """候选被熔断挡住时给管理页/请求历史的原因文案。
+
+        OPEN 是「熔断中」；HALF_OPEN 名额已用尽是「半开探测中（等探针结果）」
+        —— 通道本身并没有再失败，只是半开探针在跑、名额被占着，写「熔断中」
+        会让人以为通道刚又挂了（2026-12-22 MiniMax-M4 被 4xx 探针卡死时）。
+        """
+        b = self.pool._breakers.get(cid)
+        state = b.snapshot()["state"] if b is not None else "closed"
+        return "半开探测中" if state == "half_open" else "熔断中"
 
     def _entries(self, body=None, trace=None):
         """候选 (模型, 供应商) 列表，已过滤停用/熔断/不支持/未登记。
@@ -188,7 +226,7 @@ class AutoRouter:
                     _note_skip(trace, model, cid, "通道无此模型")
                     continue
                 if not self._breaker_peek(cid):
-                    _note_skip(trace, model, cid, "熔断中")
+                    _note_skip(trace, model, cid, self._breaker_skip_reason(cid))
                     continue
                 key = (model, cid)
                 if key in seen:

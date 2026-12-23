@@ -14,7 +14,7 @@
   * { box-sizing:border-box; margin:0; padding:0; }
   body { font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
          background:var(--bg); color:var(--text); font-size:14px; line-height:1.5; }
-  .wrap { max-width:1180px; margin:0 auto; padding:24px 20px 60px; }
+  .wrap { width:100%; padding:24px 20px 60px; }
   header { display:flex; align-items:center; justify-content:space-between; margin-bottom:20px; }
   h1 { font-size:20px; font-weight:600; }
   h1 span { color:var(--muted); font-size:13px; font-weight:400; margin-left:10px; }
@@ -73,6 +73,8 @@
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
   th { color:var(--muted); font-weight:500; background:#fafbfc; white-space:nowrap; }
+  td { white-space:nowrap; }
+  td.wrapcell { white-space:normal; word-break:break-word; }
   tr:last-child td { border-bottom:none; }
   .mono { font-family:"Cascadia Code",Consolas,monospace; font-size:12px; }
   label { display:block; font-weight:500; margin-bottom:6px; font-size:13px; }
@@ -80,8 +82,8 @@
   .field .hint { color:var(--muted); font-size:12px; margin-top:4px; }
   .field.switch { flex-wrap:wrap; }
   .field.switch .hint { flex:0 0 100%; margin-top:2px; }
-  .fields-2 { display:grid; grid-template-columns:1fr 1fr; gap:0 16px; }
-  .fields-3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:0 16px; }
+  .fields-2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:0 16px; }
+  .fields-3 { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:0 16px; }
   input[type=text], input[type=password], input[type=number], select {
     width:100%; padding:8px 12px; border:1px solid var(--border); border-radius:7px;
     font-size:13px; font-family:inherit; background:#fff; }
@@ -140,6 +142,18 @@
   .chip .st-note { opacity:.85; font-size:11px; }
   .probe-table td:first-child { width:34px; text-align:center; }
   .probe-table input[type=checkbox] { width:auto; }
+  /* 左侧状态色条：状态卡 / 资源池行 / 提示框；参照 NetPivot 事件卡的 4px 实色左边框。
+     色值与 .badge/.chip 同源：绿=正常、琥珀=告警/降级、红=异常、蓝=信息、灰=停用/中性。 */
+  .tone { --tone:var(--border); border-left:4px solid var(--tone); }
+  .tone-ok { --tone:#16a34a; }
+  .tone-violet { --tone:#7c3aed; }
+  .tone-warn { --tone:#f59e0b; }
+  .tone-err { --tone:#dc2626; }
+  .tone-info { --tone:#2563eb; }
+  .tone-muted { --tone:#94a3b8; }
+  tr.tone-row td:first-child { border-left:3px solid var(--tone); }
+  .okbox { border-left:4px solid var(--green); }
+  .errbox { border-left:4px solid var(--red); }
   #login-mask { position:fixed; inset:0; z-index:999; background:rgba(15,23,42,.55);
     display:flex; align-items:center; justify-content:center; }
   #login-mask .login-card { background:#fff; border-radius:14px; padding:28px 32px;
@@ -224,7 +238,7 @@
       <span>后台任务 <span style="color:var(--muted);font-weight:400;font-size:12px">（Zhanlu 未结束的会话 · 随总览 3 秒刷新 · 标题为请求内任务摘要，非客户端会话名）</span></span>
       <span id="zl-active-count" class="badge info" style="margin-left:auto">加载中...</span>
     </div>
-    <div class="card" style="padding:0;overflow:hidden">
+    <div class="card" style="padding:0;overflow-x:auto">
       <table>
         <thead><tr>
           <th>会话 ID</th><th>来源客户端</th>
@@ -236,7 +250,7 @@
     </div>
 
     <div class="section-title">模型资源池 <span style="color:var(--muted);font-weight:400;font-size:12px">（/v1/models 的白名单）</span></div>
-    <div class="card" style="padding:0;overflow:hidden">
+    <div class="card" style="padding:0;overflow-x:auto">
       <table class="overview-table">
         <thead><tr>
           <th>顺序</th><th>资源池</th><th>模型 ID</th><th>供应商 / 能力（按池内顺序）</th><th>模型检测</th><th>状态</th>
@@ -251,7 +265,7 @@
               title="按真实模型 + 供应商归集；含已分配的历史 token 与升级后的新请求，明细合计等于上方累计总量">（按真实模型 + 供应商 · 含历史归集）</span>
       </span>
     </div>
-    <div class="card" style="padding:0;overflow:hidden">
+    <div class="card" style="padding:0;overflow-x:auto">
       <table>
         <thead><tr>
           <th>模型</th><th>供应商</th><th>Prompt</th><th>完成</th><th>合计</th><th>占累计</th><th>最近区间</th>
@@ -261,7 +275,7 @@
     </div>
 
     <div class="section-title">供应商状态</div>
-    <div class="card" style="padding:0;overflow:hidden">
+    <div class="card" style="padding:0;overflow-x:auto">
       <table id="ch-table">
         <thead><tr>
           <th>供应商</th><th>类型</th><th>优先级</th><th>对外可用</th><th>熔断器</th><th>可达性检测</th>
@@ -283,7 +297,7 @@
       <button class="btn-ghost btn-sm" onclick="loadRecent()">刷新</button>
       <span id="recentUpdated" style="color:var(--muted);font-size:12px;font-weight:400"></span>
     </div>
-    <div class="card" style="padding:0;overflow:hidden">
+    <div class="card" style="padding:0;overflow-x:auto">
       <table>
         <thead><tr><th>时间</th><th>来源程序</th><th>供应商</th><th>状态</th><th>模型</th><th>请求ID</th><th>模态</th><th>跳过原因</th><th>Prompt</th><th>完成</th><th>耗时</th><th>输出速度</th><th>错误</th></tr></thead>
         <tbody id="recent-body"></tbody>
@@ -294,7 +308,7 @@
 
   <!-- ============ 基础设置 ============ -->
   <div class="page" id="page-basic">
-    <div class="card">
+    <div class="card tone tone-info" id="card-global">
       <div class="section-title">全局设置</div>
       <div class="fields-3">
         <div class="field">
@@ -365,7 +379,7 @@
     </div>
 
 
-    <div class="card">
+    <div class="card tone tone-ok" id="card-hc">
       <div class="section-title">供应商可达性检测</div>
       <p class="hint" style="margin-bottom:12px">
         后台定时检测每个供应商是否可达（轻量端口/TCP 探测，不打对话接口，不产生费用）。
@@ -403,7 +417,7 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="card tone tone-ok" id="card-mh">
       <div class="section-title">模型可用性检测（清单核对 + 真实调用）</div>
       <p class="hint" style="margin-bottom:12px">
         定期核对上游 /models 清单，模型被下架即从对外列表移除；同时按模型统计真实调用成功率。
@@ -481,7 +495,7 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="card tone tone-violet" id="card-dyn">
       <div class="section-title">动态排序（运行时选路）</div>
       <p class="hint" style="margin-bottom:12px">
         开启后，资源池顺序不再固定：每次选路按「硬门槛 → 模态匹配 → 优先模型 → 健康度档 → 响应耗时档」分层挑候选。
@@ -537,7 +551,7 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="card tone tone-muted" id="card-quiet">
       <div class="section-title">安静时段（主动检测不打扰）</div>
       <p class="hint" style="margin-bottom:12px">
         时段内供应商可达性探测、模型清单核对与极小探测整轮跳过：不发请求、不改状态、不累计健康度与响应时长。
@@ -559,7 +573,7 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="card tone tone-warn" id="card-rr">
       <div class="section-title">DeepSeek 思考字段回传补齐</div>
       <p class="hint" style="margin-bottom:12px">
         DeepSeek thinking 模式要求历史 assistant 消息回传 reasoning_content。客户端若漏带该字段会 400；
@@ -576,7 +590,7 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="card tone tone-ok" id="card-save">
       <div class="section-title">保存配置</div>
       <p class="hint" style="margin-bottom:12px">
         修改仅在点击「保存全部配置」后写入磁盘。密钥字段留空表示沿用已保存值，页面上的掩码不会被覆盖。
@@ -808,7 +822,7 @@
 
   <!-- ============ 地址池（auto-router + 自定义池，同一套界面） ============ -->
   <div class="page" id="page-pool">
-    <div class="card">
+    <div class="card tone tone-info" id="card-addr">
       <div class="section-title">地址池</div>
       <p class="hint" style="margin-bottom:12px">
         顶部切换池：第一项「auto-router」是内置池（不可删除），点它就是原来的资源池界面（模型清单 + 按供应商检测加入）。
@@ -818,7 +832,7 @@
       <div id="pool-switcher" class="pool-switcher"></div>
     </div>
 
-    <div class="card" id="builtin-preferred" style="display:none">
+    <div class="card tone tone-violet" id="builtin-preferred" style="display:none">
       <div class="section-title">内置 auto-router · 优先模型</div>
       <p class="hint" style="margin-bottom:12px">
         内置虚拟池单独使用的优先模型名单；留空则沿用「动态排序」卡片里的全局名单。
@@ -831,7 +845,7 @@
       </div>
     </div>
 
-    <div class="card" id="vpool-settings" style="display:none">
+    <div class="card tone tone-violet" id="vpool-settings" style="display:none">
       <div class="section-title">自定义池设置</div>
       <div class="fields-3">
         <div class="field">
@@ -883,7 +897,7 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="card tone tone-ok" id="card-pool-list">
       <div class="section-title" id="pool-list-title">资源池（拖动调整模型顺序）</div>
       <p class="hint" id="pool-list-hint" style="margin-bottom:12px">
         池内顺序即展示 / 选用顺序，只有池内模型对外服务；同名不同供应商各算一个模型（名@供应商）。
@@ -910,7 +924,7 @@
       <div class="ch-empty" id="pool-list-empty" style="display:none">当前池为空，可在下方检测模型并加入。</div>
     </div>
 
-    <div class="card">
+    <div class="card tone tone-ok" id="card-probe">
       <div class="section-title">模型检测（按供应商）</div>
       <div class="fields-2">
         <div class="field">
@@ -1240,7 +1254,9 @@ function renderRecent(recent) {
     const msgTxt = r.msg_id
       ? `<span class="badge info" title="${esc(r.msg_id)} · 与官方平台消耗明细的请求ID一致">…${esc(r.msg_id.slice(-8))}</span>`
       : '<span style="color:var(--muted)">-</span>';
-    return `<tr${r.affinity_miss ? ' style="background:#fffbeb"' : ''}>
+    // 请求历史 20 行/页：成功行不加色条（否则整屏绿条太吵），只标失败（红）与亲和失效（琥珀）。
+    const recTone = r.affinity_miss ? "warn" : (r.ok ? "" : "err");
+    return `<tr${recTone ? ' class="tone-row tone-' + recTone + '"' : ''}${r.affinity_miss ? ' style="background:#fffbeb"' : ''}>
       <td class="mono">${esc(r.time)}</td>
       <td>${caller}</td>
       <td>${srcBadge}</td>
@@ -1248,12 +1264,12 @@ function renderRecent(recent) {
       <td class="mono">${esc(r.model || "-")}${r.resolved ? '<br><span style="color:var(--muted);font-size:11px">→ ' + esc(r.resolved) + '</span>' : ""}</td>
       <td>${msgTxt}</td>
       <td>${modTxt}</td>
-      <td style="max-width:260px;word-break:break-all">${skipTxt}</td>
+      <td class="wrapcell" style="max-width:300px">${skipTxt}</td>
       <td class="mono" title="${r.tokens_estimated ? '上游未提供 usage，本地估算' : '上游实测'}">${r.tokens_estimated ? '≈' : ''}${r.prompt_tokens || 0}</td>
       <td class="mono" title="${r.tokens_estimated ? '上游未提供 usage，本地估算' : '上游实测'}">${r.tokens_estimated ? '≈' : ''}${r.completion_tokens || 0}</td>
       <td class="mono">${r.latency == null ? "-" : r.latency + "s"}</td>
       <td class="mono" title="流式：首个输出增量到末个输出增量；非流式：整次请求耗时">${r.output_tps > 0 ? Number(r.output_tps).toFixed(1) + " token/s" : '-'}</td>
-      <td style="max-width:240px;word-break:break-all">${esc(r.error || "") || '<span style="color:var(--muted)">-</span>'}</td>
+      <td class="wrapcell" style="max-width:240px">${esc(r.error || "") || '<span style="color:var(--muted)">-</span>'}</td>
     </tr>`;
   }).join("") : '<tr><td colspan="13" class="empty">暂无请求记录</td></tr>';
 }
@@ -1467,10 +1483,10 @@ function renderZhanluSessions(list) {
   cnt.textContent = rows.length ? rows.length + " 个运行中" : "无运行中任务";
   cnt.className = "badge " + (rows.length ? "warn" : "ok");
   $("zl-active-body").innerHTML = rows.length ? rows.map(s =>
-    `<tr>
+    `<tr class="tone-row tone-warn">
       <td class="mono" title="${esc(s.sid)}">${esc(s.sid)}</td>
       <td>${esc(s.caller || "-")}</td>
-      <td style="max-width:360px;word-break:break-all" title="${esc(s.title || "")}">
+      <td class="wrapcell" style="max-width:520px" title="${esc(s.title || "")}">
         ${esc(s.title || "（未取到标题）")}
         ${s.workspace ? `<div style="color:var(--muted);font-size:12px">目录 ${esc(s.workspace)}</div>` : ""}
         ${s.model ? `<div style="color:var(--muted);font-size:12px">模型 ${esc(s.model)}</div>` : ""}
@@ -1538,44 +1554,66 @@ async function loadOverview() {
       return (v / 10000).toFixed(a < 1000000 ? 2 : 1) + "万";
     };
     const exactNum = n => (Number(n) || 0).toLocaleString();
+    const usableCount = ads.filter(a => a.usable !== false).length;
+    const rateTone = s.success_rate == null ? "muted"
+      : (s.success_rate >= 95 ? "ok" : s.success_rate >= 80 ? "warn" : "err");
+    const usableTone = !ads.length ? "muted"
+      : (usableCount === ads.length ? "ok" : usableCount ? "warn" : "err");
+    const hc = d.health_check;
+    const hcTone = !hc ? "muted" : (!hc.config.enabled ? "muted" : (hc.running ? "ok" : "warn"));
+    const quietTone = (qh.invalid_ranges || []).length ? "err"
+      : (qh.active ? "info" : (qh.enabled ? "ok" : "muted"));
+    // 供基础设置页卡片色条取用：运行中/安静中/非法时段都是实时状态。
+    window.moduleLive = {
+      hcRunning: hc ? !!hc.running : null,
+      mhRunning: d.model_health ? !!d.model_health.running : null,
+      quietActive: !!qh.active,
+      quietInvalid: (qh.invalid_ranges || []).length,
+    };
     const cards = [
-      ["总请求数", s.total.toLocaleString(), "成功 " + s.success + " / 失败 " + s.failed],
-      ["成功率", s.success_rate == null ? "-" : s.success_rate + "%", "池内所有供应商汇总"],
+      ["总请求数", s.total.toLocaleString(), "成功 " + s.success + " / 失败 " + s.failed,
+        s.total ? (s.failed > 0 ? "warn" : "ok") : "muted"],
+      ["成功率", s.success_rate == null ? "-" : s.success_rate + "%", "池内所有供应商汇总", rateTone],
       ["本次 Token",
         `<span title="精确值 ${exactNum(s.total_tokens)}；prompt ${exactNum(s.prompt_tokens)} · completion ${exactNum(s.completion_tokens)}">${fmtToken(s.total_tokens)}</span>`,
-        "本进程启动起算"],
+        "本进程启动起算", "info"],
       ["累计 Token",
         `<span title="精确值 ${exactNum(th.total_tokens)}；prompt ${exactNum(th.prompt_tokens)} · completion ${exactNum(th.completion_tokens)}${th.estimated_prompt_tokens || th.estimated_completion_tokens ? "（含估算）" : ""}">${fmtToken(th.total_tokens)}</span>`,
-        "落盘累计 · 重启不清零"],
-      ["运行时间", fmtDuration(s.uptime_seconds), "启动于本进程"],
-      ["可用供应商", ads.filter(a => a.usable !== false).length + " / " + ads.length,
+        "落盘累计 · 重启不清零", "info"],
+      ["运行时间", fmtDuration(s.uptime_seconds), "启动于本进程", "ok"],
+      ["可用供应商", usableCount + " / " + ads.length,
         "配置停用 " + ads.filter(a => a.enabled === false).length
-        + " · 不可达 " + ads.filter(a => a.usable === false && a.enabled !== false).length],
-      ["可达性监测", d.health_check
-        ? (d.health_check.config.enabled ? (d.health_check.running ? "开启" : "未运行") : "关闭")
+        + " · 不可达 " + ads.filter(a => a.usable === false && a.enabled !== false).length,
+        usableTone],
+      ["可达性监测", hc
+        ? (hc.config.enabled ? (hc.running ? "开启" : "未运行") : "关闭")
         : "未启用",
-        d.health_check
-          ? (d.health_check.config.enabled
-              ? `每 ${d.health_check.config.interval}s 检测 · 不可达 ${(d.health_check.down || []).length} 个`
-              : `定期检测已关闭 · 当前不可达 ${(d.health_check.down || []).length} 个`)
-          : ""],
+        hc
+          ? (hc.config.enabled
+              ? `每 ${hc.config.interval}s 检测 · 不可达 ${(hc.down || []).length} 个`
+              : `定期检测已关闭 · 当前不可达 ${(hc.down || []).length} 个`)
+          : "",
+        hcTone],
       ["资源池模型", (d.pool_views || []).reduce((n, v) => n + (v.rows || []).length, 0) + " 个",
         (d.pool_views || []).length + " 个池 · 对外暴露 "
-        + (d.exposed_model_count || 0) + " 条（含供应商变体）"],
+        + (d.exposed_model_count || 0) + " 条（含供应商变体）", "info"],
       ["安静时段", (qh.invalid_ranges || []).length ? "配置无效"
         : (qh.active ? "安静中" : (qh.enabled ? "未到时段" : "未启用")),
         (qh.invalid_ranges || []).length
           ? "非法时段：" + (qh.invalid_ranges || []).join(", ")
           : (qh.enabled ? "时段 " + (qh.ranges || []).join(", ")
-              + (qh.active ? " · 主动检测已跳过" : "") : "主动检测照常运行")],
+              + (qh.active ? " · 主动检测已跳过" : "") : "主动检测照常运行"),
+        quietTone],
       ["动态排序", dyn.enabled ? (dyn.frozen === "quiet" ? "安静中冻结"
         : "运行时") : "关闭",
         dyn.enabled ? `已重排 ${Object.keys(dyn.scopes || {}).length} 组候选；不写手工配置`
-          : "按手工顺序选路"],
+          : "按手工顺序选路",
+        dyn.enabled ? (dyn.frozen === "quiet" ? "info" : "ok") : "muted"],
     ];
-    $("stat-cards").innerHTML = cards.map(([label, value, sub]) =>
-      `<div class="card"><div class="stat-label">${label}</div><div class="stat-value">${value}</div><div class="stat-sub">${sub}</div></div>`
+    $("stat-cards").innerHTML = cards.map(([label, value, sub, tone]) =>
+      `<div class="card tone tone-${tone || "muted"}"><div class="stat-label">${label}</div><div class="stat-value">${value}</div><div class="stat-sub">${sub}</div></div>`
     ).join("");
+    applyCardTones();
 
     // 模型级 token 明细：账本新增维度，可能与上方历史总量不等（明细自升级后起算）。
     $("token-by-model-body").innerHTML = renderTokenByModel(
@@ -1626,23 +1664,31 @@ async function loadOverview() {
         ? `<span class="badge info">${esc(v.label || v.id)}</span>${v.enabled === false ? ' <span class="badge warn">池已停用</span>' : ""}`
         : `<span class="badge">${esc(v.label || v.id || "auto-router")}</span>`;
       let st;
+      let stTone = "ok";
       if (v.enabled === false) {
         st = '<span class="badge warn">池已停用</span>';
+        stTone = "muted";
       } else if (m.virtual) {
         st = `<span class="badge ok">虚拟自动</span> <span style="color:var(--muted);font-size:12px">策略 ${esc(m.strategy || "priority")}</span>`;
+        stTone = "info";
       } else if (m.enabled === false) {
         st = '<span class="badge warn">已停用</span>';
+        stTone = "muted";
       } else if (!registered.length) {
         st = '<span class="badge warn">未指定供应商</span>';
+        stTone = "warn";
       } else if (available.length === registered.length) {
         st = '<span class="badge ok">已上线</span>';
+        stTone = "ok";
       } else if (available.length) {
         st = '<span class="badge warn">部分可用</span>';
+        stTone = "warn";
       } else {
         const reasons = [...new Set(stateKeys)].map(k => POOL_STATE_LABEL[k] || "不可用");
         st = `<span class="badge warn">${esc(reasons.join(" / "))}</span>`;
+        stTone = "err";
       }
-      return `<tr>
+      return `<tr class="tone-row tone-${stTone}">
         <td class="mono">${i + 1}</td>
         <td>${poolCell}</td>
         <td class="mono">${esc(m.id)}${contextTag(m)}${m.virtual ? '<span class="builtin-tag">不绑定供应商</span>' : ""}${m.virtual_pool ? '<span class="badge info" style="margin-left:4px">池内候选</span>' : ""}</td>
@@ -1685,18 +1731,21 @@ async function loadOverview() {
       const healthRateTxt = rateMetricHtml(a.health_rate, a.health_ok, a.health_total,
         "供应商可达性 = 域名连通探测存活次数 / 探测总次数（不消耗 token）；不同于模型「模型可用」");
       const respTxt = latencyMetricHtml(a.response_latency, a.latency_source);
-      return `<tr>
+      const adTone = a.enabled === false ? "muted"
+        : (a.breaker_state === "open" || a.usable === false ? "err"
+          : (a.breaker_state === "half_open" ? "warn" : "ok"));
+      return `<tr class="tone-row tone-${adTone}">
         <td>${esc(a.name)}<br>${providerBadge(a.cid, "", a.name, "mono")}</td>
         <td>${esc(KIND_LABEL[a.kind] || a.kind)}</td>
         <td>P${a.priority}</td>
         <td>${usable}</td>
         <td>${br}<br><span style="color:var(--muted);font-size:12px">失败 ${a.breaker_fails}</span></td>
-        <td style="max-width:260px;word-break:break-all">${healthTxt}</td>
+        <td class="wrapcell" style="max-width:340px">${healthTxt}</td>
         <td>${healthRateTxt}</td>
         <td>${a.ok}<br><span style="color:var(--muted);font-size:12px">失败 ${a.fail}</span></td>
         <td>${rate}</td>
         <td>${respTxt}</td>
-        <td style="max-width:260px;word-break:break-all">${esc(a.last_error || "") || '<span style="color:var(--muted)">-</span>'}</td>
+        <td class="wrapcell" style="max-width:420px">${esc(a.last_error || "") || '<span style="color:var(--muted)">-</span>'}</td>
       </tr>`;
     }).join("");
     $("ch-table").querySelector("tbody").innerHTML = rows || '<tr><td colspan="11" class="empty">暂无供应商</td></tr>';
@@ -1796,6 +1845,37 @@ const AUTO_POOL_DEFAULT = {enabled: false, id: "", strategy: "priority",
   rotation_scope: "client", affinity_window: 600, candidates: []};
 const BUILTIN_POOL_DEFAULT = {enabled: false, id: "auto-router", strategy: "priority",
   rotation_scope: "client", affinity_window: 600, candidates: [], builtin: true};
+
+// 基础设置 / 资源池页各子区域的左侧色条：按该模块的启停与实时状态着色，
+// 与总览统计卡同一套色值（绿=启用正常、琥珀=异常/未运行、红=配置无效、蓝=通用、紫=策略、灰=关闭）。
+function setCardTone(id, tone) {
+  const el = $(id);
+  if (!el) return;
+  ["ok", "warn", "err", "info", "muted", "violet"].forEach(t => el.classList.remove("tone-" + t));
+  el.classList.add("tone-" + tone);
+}
+
+function applyCardTones() {
+  const c = configData || {};
+  const live = window.moduleLive || {};
+  const hc = Object.assign({}, HEALTH_DEFAULT, c.health_check || {});
+  const mh = Object.assign({}, MODEL_HEALTH_DEFAULT, c.model_health || {});
+  const dyn = Object.assign({}, DYNAMIC_SORT_DEFAULT, c.dynamic_sort || {});
+  const quiet = Object.assign({}, QUIET_DEFAULT, c.quiet_hours || {});
+  const rr = Object.assign({ enabled: false }, c.reasoning_repair || {});
+  // 启用后后台线程还在跑 = 正常；启用但线程没起来 = 琥珀告警。
+  const modTone = (on, running) => (!on ? "muted" : (running === false ? "warn" : "ok"));
+  setCardTone("card-global", "info");
+  setCardTone("card-hc", modTone(!!hc.enabled, live.hcRunning));
+  setCardTone("card-mh", modTone(!!mh.enabled, live.mhRunning));
+  setCardTone("card-dyn", dyn.enabled ? "violet" : "muted");
+  setCardTone("card-quiet", live.quietInvalid ? "err"
+    : (live.quietActive ? "info" : (quiet.enabled ? "ok" : "muted")));
+  setCardTone("card-rr", rr.enabled ? "ok" : "muted");
+  setCardTone("card-save", "info");
+  setCardTone("card-addr", "info");
+  setCardTone("card-probe", "info");
+}
 
 function currentPool() { return poolCur < 0 ? null : autoPoolsDraft[poolCur]; }
 
@@ -1911,11 +1991,15 @@ function renderPoolSettings() {
     const input = $("cfg-builtin-preferred");
     if (input) input.value = bp.preferred_models == null ? ""
       : (bp.preferred_models.length ? bp.preferred_models.join(", ") : "-");
+    // 有本池名单=紫（策略生效）；留空沿用全局=蓝；填「-」显式不用=灰。
+    setCardTone("builtin-preferred", bp.preferred_models == null ? "info"
+      : (bp.preferred_models.length ? "violet" : "muted"));
   }
   if (!box) return;
   const p = currentPool();
   box.style.display = p ? "" : "none";
   if (!p) return;
+  setCardTone("vpool-settings", p.enabled === false ? "muted" : "ok");
   document.querySelectorAll("#vpool-settings [data-vk]").forEach(n => {
     const k = n.getAttribute("data-vk");
     if (k === "enabled") n.value = String(!!p.enabled);
@@ -2063,6 +2147,7 @@ async function loadConfig() {
     renderPoolSwitcher();
     renderPoolSettings();
     renderResourcePool();
+    applyCardTones();
     cancelEdit();
   } catch (e) {
     toast("加载配置失败: " + e.message, true);
@@ -2088,7 +2173,7 @@ function renderChannelList() {
       .map(m => m.id)
       .join(", ") || "未入池";
     const rt = providerRuntime[c.id] || {};
-    return `<tr>
+    return `<tr class="tone-row tone-${c.enabled === false ? "muted" : "ok"}">
     <td>${providerBadge(c.id, "", c.name, "mono")}</td>
     <td>${esc(c.name)}${builtin ? '<span class="builtin-tag">内置</span>' : ""}</td>
     <td>${esc(KIND_LABEL[c.kind] || c.kind)}</td>
@@ -2097,7 +2182,7 @@ function renderChannelList() {
       <input type="checkbox" ${c.enabled === false ? "" : "checked"}
         onchange="toggleChannel(${i}, this.checked)">${c.enabled === false ? "停用" : "启用"}
     </label></td>
-    <td class="mono">${esc(models)}</td>
+    <td class="mono wrapcell" style="max-width:420px">${esc(models)}</td>
     <td>${rateMetricHtml(rt.health_rate, rt.health_ok, rt.health_total,
       "供应商可达性 = 域名连通探测存活次数 / 探测总次数（不消耗 token）；不同于模型「模型可用」")}</td>
     <td>${latencyMetricHtml(rt.response_latency, rt.latency_source)}</td>
@@ -2482,6 +2567,7 @@ function renderResourcePool() {
   const box = $("pool-list");
   const view = poolViewItems();
   $("pool-list-empty").style.display = view.length ? "none" : "";
+  let cardTone = view.length ? "ok" : "muted";   // 空池=灰；任一行红/琥珀则整卡升级
   const listTitle = $("pool-list-title");
   if (listTitle) listTitle.textContent = poolCur < 0
     ? "资源池（拖动调整模型顺序）" : currentPoolLabel() + " · 池内模型（拖动调整顺序）";
@@ -2500,7 +2586,18 @@ function renderResourcePool() {
       const c = providerColor(cid);
       return `<span class="chip st-${esc(st.state)}" style="background:${c.bg};color:${c.fg}" title="${esc(cid)}${esc(tip)}">${esc(cid)}<span class="st-note" style="color:${providerStateFg(st.state)};opacity:1"> · ${esc(label)}</span>${x}</span>`;
     }).join("");
-    return `<div class="pool-item" draggable="true" data-index="${i}"
+    // 行左侧状态条：停用=灰；任一供应商熔断/风控/不可达=红；半开/未知/禁用=琥珀；全正常=绿。
+    let pTone = "muted";
+    if (m.enabled !== false) {
+      const pstates = provs.map(cid => providerStateOf(cid).state);
+      if (!provs.length) pTone = "warn";
+      else if (pstates.some(x => x === "open" || x === "cooling" || x === "unreachable")) pTone = "err";
+      else if (pstates.some(x => x === "half_open" || x === "unknown" || x === "disabled")) pTone = "warn";
+      else pTone = "ok";
+    }
+    if (pTone === "err") cardTone = "err";
+    else if (pTone === "warn" && cardTone !== "err") cardTone = "warn";
+    return `<div class="pool-item tone tone-${pTone}" draggable="true" data-index="${i}"
       ondragstart="poolDragStart(event, ${i})" ondragover="poolDragOver(event, ${i})"
       ondragleave="poolDragLeave(event)" ondrop="poolDrop(event, ${i})"
       ondragend="poolDragEnd(event)">
@@ -2529,6 +2626,7 @@ function renderResourcePool() {
       </span>
     </div>`;
   }).join("");
+  setCardTone("card-pool-list", cardTone);
   renderChannelList();  // 供应商列表的模型列从 auto-router 池派生，池变动后同步刷新
 }
 
@@ -2650,7 +2748,7 @@ async function probeModels() {
       <td>${providerBadge(cid, "", "本次检测所选供应商")}</td>
       <td>${m.context_length ? m.context_length.toLocaleString() : "-"}</td>
       <td>${esc(m.source || "-")}</td>
-      <td>${esc(m.desc || "")}</td>
+      <td class="wrapcell" style="max-width:520px">${esc(m.desc || "")}</td>
     </tr>`).join("");
   } catch (e) {
     $("probe-error").style.display = "";

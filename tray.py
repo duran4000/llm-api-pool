@@ -428,6 +428,14 @@ class NOTIFYICONDATA(ctypes.Structure):
     ]
 
 
+class NOTIFYICONIDENTIFIER(ctypes.Structure):
+    """Shell_NotifyIconGetRect 的入参（图标还在不在通知区，靠它判断）。"""
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uID", wintypes.UINT),
+        ("guidItem", ctypes.c_byte * 16),
+    ]
+
+
 WNDPROC = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
@@ -518,6 +526,14 @@ user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATA)]
+shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
+shell32.Shell_NotifyIconGetRect.argtypes = [
+    ctypes.POINTER(NOTIFYICONIDENTIFIER), ctypes.POINTER(wintypes.RECT)]
+user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.RegisterWindowMessageW.restype = wintypes.UINT
+user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 
@@ -670,6 +686,8 @@ class TrayApp:
         self._explorer_mark = None   # 上一次记录的 explorer PID
         self._last_explorer_pid = None
         self._healing = False        # 自愈/手动重启进行中，避免并发重复拉起
+        self._taskbar_msg = None     # explorer 重建任务栏时广播的 TaskbarCreated
+        self._last_tip = ""          # 最近一次写入通知区的提示文字（重注册复用）
 
     def _nid(self):
         nid = NOTIFYICONDATA()
@@ -679,12 +697,43 @@ class TrayApp:
         return nid
 
     def _add_icon(self, hicon, tip):
+        """注册托盘图标；已有同名记录时 NIM_ADD 会失败，先删再加一次。"""
         nid = self._nid()
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAYICON
         nid.hIcon = hicon
         nid.szTip = tip[:127]
-        shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+        ok = shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+        if not ok:
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            ok = shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+        return bool(ok)
+
+    def _icon_present(self):
+        """图标此刻是否还在通知区（Shell_NotifyIconGetRect 成功即还在）。
+
+        只看 explorer PID 不可靠：explorer 重建时 NIM_ADD 可能落在任务栏
+        尚未就绪的窗口期，返回值又被忽略，就再也没人补注册（2026-12-22）。
+        """
+        try:
+            nii = NOTIFYICONIDENTIFIER()
+            nii.cbSize = ctypes.sizeof(NOTIFYICONIDENTIFIER)
+            nii.hWnd = self.hwnd
+            nii.uID = self._icon_id
+            rc = wintypes.RECT()
+            hr = shell32.Shell_NotifyIconGetRect(ctypes.byref(nii), ctypes.byref(rc))
+            return hr == 0
+        except Exception:
+            return True   # 探测不了就当正常，避免无谓重注册
+
+    def _current_tip(self):
+        """重注册时用最近一次刷新记下的提示文字，不在窗口线程里做网络探测。"""
+        return getattr(self, "_last_tip", None) or ("LLM API Pool\n%s" % ADMIN_URL)
+
+    def _readd_icon(self):
+        if not self.hwnd or not self.hicon:
+            return False
+        return self._add_icon(self.hicon, self._current_tip())
 
     def _update_icon(self, hicon, tip):
         nid = self._nid()
@@ -718,6 +767,7 @@ class TrayApp:
     def _refresh_loop(self):
         last = None
         down_streak = 0
+        icon_miss = 0
         while not self._stop_flag.is_set():
             try:
                 # explorer 重启自愈：托盘图标是发给旧 explorer 进程的，explorer 一旦
@@ -731,11 +781,21 @@ class TrayApp:
                         log("explorer 重启(pid %s->%s)，重新注册托盘图标"
                             % (self._last_explorer_pid, exp_pid))
                     self._last_explorer_pid = exp_pid
-                    self._add_icon(self.hicon, "LLM API Pool - %s\n%s" % (
-                        "运行中" if self.service.port_listening(timeout=PROBE_TIMEOUT)
-                        else "已停止", ADMIN_URL))
+                    self._readd_icon()
                     last = None  # 强制下一轮刷新状态与图标
                     continue
+                # 图标自愈：explorer 重建时 NIM_ADD 可能失败/被丢弃，与 PID 变化无关，
+                # 每轮直接问通知区「我的图标还在不在」，连续两轮不在才补注册
+                # （刚注册完通知区可能有短暂延迟，单次探测失败不算丢）。
+                if self.hwnd and not self._icon_present():
+                    icon_miss += 1
+                    if icon_miss >= 2:
+                        if self._readd_icon():
+                            log("托盘图标不在通知区，已重新注册")
+                            icon_miss = 0
+                            last = None
+                else:
+                    icon_miss = 0
                 if self.service.port_listening(timeout=PROBE_TIMEOUT):
                     down_streak = 0
                     ok, _ = self.service.health()
@@ -760,7 +820,8 @@ class TrayApp:
                 if state != last:
                     icon = {"ok": ICON_GREEN, "warn": ICON_AMBER, "down": ICON_RED}[state]
                     h = load_icon(icon)
-                    self._update_icon(h, "LLM API Pool - %s\n%s" % (text, ADMIN_URL))
+                    self._last_tip = "LLM API Pool - %s\n%s" % (text, ADMIN_URL)
+                    self._update_icon(h, self._last_tip)
                     self.hicon = h
                     last = state
                     log("状态变更：%s" % text)
@@ -768,8 +829,28 @@ class TrayApp:
                 log("刷新状态异常：%r" % exc)
             self._stop_flag.wait(3.0)
 
-    # --- explorer 进程检测（Toolhelp32 遍历，纯 ctypes，不额外起进程）---
+    # --- explorer 进程检测 ---
     def _explorer_pid(self):
+        """真正持有任务栏（Shell_TrayWnd）的 explorer 进程 PID。
+
+        以前取的是进程快照里第一个 explorer.exe——系统可能同时存在多个
+        explorer（12-22 19:50 后就有 15108 与真正的 shell 444340 并存），
+        快照顺序不保证第一个是 shell：拿错之后真实 shell 再重启也检测不到，
+        图标丢了永远不补（19:51 日志只报了一次「16012->15108」就再没动过）。
+        """
+        try:
+            hwnd = user32.FindWindowW("Shell_TrayWnd", None)
+            if hwnd:
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    return pid.value
+        except Exception:
+            pass
+        return self._first_explorer_pid()
+
+    # --- explorer 进程检测兜底（Toolhelp32 遍历，纯 ctypes，不额外起进程）---
+    def _first_explorer_pid(self):
         TH32CS_SNAPPROCESS = 0x2
         INVALID_HANDLE_VALUE = -1
 
@@ -922,6 +1003,10 @@ class TrayApp:
         user32.PostMessageW(self.hwnd, WM_DESTROY, 0, 0)
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if self._taskbar_msg and msg == self._taskbar_msg:
+            # explorer 重建任务栏时广播；这是重新注册图标最直接的时机。
+            self._readd_icon()
+            return 0
         if msg == WM_DRAWITEM:
             self._draw_status_item(lparam)
             return 0
@@ -951,10 +1036,12 @@ class TrayApp:
         if not self.hwnd:
             raise RuntimeError("创建托盘窗口失败：%s" % ctypes.GetLastError())
 
+        self._taskbar_msg = user32.RegisterWindowMessageW("TaskbarCreated")
         running = self.service.port_listening(timeout=PROBE_TIMEOUT)
         self.hicon = load_icon(ICON_GREEN if running else ICON_RED)
-        self._add_icon(self.hicon, "LLM API Pool - %s\n%s" % (
-            "运行中" if running else "已停止", ADMIN_URL))
+        self._last_tip = "LLM API Pool - %s\n%s" % (
+            "运行中" if running else "已停止", ADMIN_URL)
+        self._add_icon(self.hicon, self._last_tip)
         threading.Thread(target=self._refresh_loop, daemon=True).start()
 
         if not running:

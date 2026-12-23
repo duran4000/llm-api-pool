@@ -33,9 +33,9 @@ class OriginResolver:
         self._local_at = 0.0
         self._local_ips = {"127.0.0.1", "::1"}
 
-    def _refresh_locked(self):
+    def _refresh_locked(self, force=False):
         now = time.monotonic()
-        if self._table_at and now - self._table_at < self.ttl:
+        if not force and self._table_at and now - self._table_at < self.ttl:
             return
         self._table_at = now
         peers = {}
@@ -109,7 +109,13 @@ class OriginResolver:
             self._refresh_locked()
             entry = self._peers.get((ip, port))
             if not entry or (server_port and entry[1] != int(server_port)):
-                return dict(UNKNOWN)
+                # 缓存表是 0.75s 前的快照，新起的连接（尤其短连接/连接池刚建）
+                # 不在里面就会误判 unknown。查不到时强制重扫一次，仍没有才算真 unknown。
+                # 强制扫描会把 _table_at 推到当前，后续 ttl 内不会重复枚举。
+                self._refresh_locked(force=True)
+                entry = self._peers.get((ip, port))
+                if not entry or (server_port and entry[1] != int(server_port)):
+                    return dict(UNKNOWN)
             pid = entry[0]
             if not pid:
                 return dict(UNKNOWN)

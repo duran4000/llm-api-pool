@@ -142,6 +142,15 @@ CLOSED --(连续失败 >= fail_threshold)--> OPEN --(冷却 cooldown 秒)--> HAL
     唯一名额耗光，真实请求永远被拒、熔断再也无法自动恢复——这就是「限流恢复后
     仍显示熔断、路由不调度、永不触发」的死循环。S10 测试覆盖：连列 5 次候选后
     探针仍为 0，真请求才消耗、名额用尽即拒。
+- **半开探针必须归还（2026-12-22 MiniMax-M4 卡半开）**：HALF_OPEN 下 `allow()` 每次
+  消耗 1 个探针名额（`probes+=1`），但只有 `record_success`（归零）与
+  `record_failure` 计熔断（OPEN）会动它。若探针请求是 **4xx UPSTREAM_REJECTED**
+  （请求本身问题）/ 软失败 / 客户端断开，熔断器**不计失败**，名额却不回来 →
+  `probes` 停在 `half_open_probes`，`peek()` 恒 False，选路永远写「熔断中」，
+  通道再没请求能来探活。修法：`_Breaker.release_probe()`（仅 HALF_OPEN 且 probes>0
+  时 `probes-=1`，不翻状态）；`_on_failure` 在 `breaker=False` 分支归还，
+  `routes` 在 `CancelledError` / kilo SSE 客户端断开时归还。文案区分：half_open
+  被占名额 →「半开探测中」，OPEN →「熔断中」（`AutoRouter._breaker_skip_reason()`）。
 - 手动复位：`POST /admin/api/breaker/reset`。
 
 ### 3.3.1 reasoning_content 400 诊断与补齐（2026-12-03）
@@ -462,7 +471,8 @@ Trae 侧只需切换模型 ID，无需改中转配置。
   缺失项**；提交时 `buildConfigPayload()->poolCandidatesToConfig()` 反向映射回
   `{model, providers, ...元数据}`，`allPools[0]` 写回 `auto_router`（去 builtin）、
   `slice(1)` 写回 `auto_pools`。候选元数据字段由 `config_editor._clean_virtual_meta()`
-  校验后落盘，不参与选路，仅保证「图形 / 实测窗口」标签刷新不丢。
+  校验后落盘。这些元数据**同时是模态选路的判据**（见下条「候选能力参与选路」），
+  不只是标签。
   供应商改名同步遍历全部池候选。CRLF 格式保持。
 - **每池独立优先模型**（2026-12-18）：`auto_router` 与每个 `auto_pools[]` 都可带
   `preferred_models`（数组或逗号串，`dynamic_rank.normalize_preferred()` 归一化去重），
@@ -486,7 +496,24 @@ Trae 侧只需切换模型 ID，无需改中转配置。
   管理页 `PUT /admin/api/config` 保存后热重载即刻生效，实测 `overview.auto_pools[].preferred_models`
   立刻变成新值，**不需要重启进程**。
 
-**实测/回归**：`tests/test_auto_pools.py`（85 PASS，P9 已改为**单页合并**断言：
+- **候选能力参与选路**（2026-12-18）：同一模型的模态元数据在 `model_pool` 条目与各
+  虚拟池候选项里**各存一份**，管理页保存/探测可能只刷新了其中一份。以前
+  `ChannelPool.model_capabilities()` / `model_supports_data_uri_image()` 只读
+  `model_pool` 条目，于是 coding-plan 候选 `MiniMax-M4` 实测 `capabilities=[text,image]`
+  却被按资源池旧值 `[text]` 判成「缺图形」，带图请求被自动选路整条跳过（在最近请求里显示
+  `MiniMax-M4@minimax：缺图形`）。修法：
+  - `AutoRouter._normalize_candidates()` 不再丢弃候选的 `capabilities` /
+    `image_data_uri`（之前只保留 `{model, providers}`，导致 `pool` 侧根本看不到候选的值）；
+  - `ChannelPool._virtual_candidate_meta(model)` 扫内置池 + 全部自定义池的候选，取并集；
+    `model_capabilities()` 把资源池条目与该并集**并起来**（任一处测出支持图形就算支持），
+    `model_supports_data_uri_image()` 取保守口径（任一处说只收 URL 就不发内联）；
+  - 选路/动态排序/显式模型模态校验都走这两个方法，因此一处修好三处跟着对。
+  - 反面：不能只改 `AutoRouter._entries()` 里的 `skip_reason`，那样动态排序的模态层
+    （`build_entry()`）和显式 `模型@供应商` 的 400 校验仍是旧值，三条路口径会不一致。
+  - 回归：`tests/test_auto_pools.py` P11（候选带 `[text,image]` 时带图请求不被跳过、内联
+    `image_data_uri=False` 仍跳过、HTTP 端到端落到 `m1@a`，外加「无能力仍判缺图形」反向对照）。
+
+**实测/回归**：`tests/test_auto_pools.py`（91 PASS，P9 已改为**单页合并**断言：
 纯 CRLF、vpool 分页清零、`pool-switcher` 切换条、内置池不在切换列表、内置不可删/
 自定义可增删、`selectPool` 整套刷新与结果串台防护、字段按池读写、当前池数组抽象、
 检测加入作用于当前池、共用拖动/▲▼/移除、候选映射回 `{model, providers}`、
@@ -1450,7 +1477,9 @@ JWK 转密钥：把 `d/x/y` 解成整数，`(x,y)` 构造公钥，
   必须先解出 `error.message` 再解析上限。
 - **落盘**：结果写入 `model_pool[i].context_probe`（含 source/method/detail/checked_at/cid），
   成功时同时写 `context_length`；`validate_config` 保留这两个字段，
-  `aggregate_models` 让实测值优先于适配器内置表，虚拟模型报池中实测最小值。
+  `aggregate_models` 让实测值优先于适配器内置表，虚拟模型报**本池候选**实测最小值
+  （`_router_context_min()`：候选自带 `context_length` 优先，缺了才回退资源池条目；
+  不再拿整个 `model_pool` 的最小值，否则不在本池候选里的低窗口模型会把虚拟池拖低）。
   适配器清单自带的 `context_length` 只标「清单值 · 未实测」，不冒充实测；读不到标「未测出」。
 - **zhanlu 直连（2026-12-17 补）**：直连网关 `/v1/chat/completions` 对超大 max_tokens 只回
   泛化 400（「请求参数错误」），不披露 context；带 query 的 `/v1/models?detail=1` 还会被
@@ -2027,7 +2056,11 @@ C1 配置默认值/0 保留/99→5/-1 报错。全套 42 个测试脚本通过�
   映射出进程名写进最近请求；「本机」含回环和所有本机网卡地址（LAN/Tailscale/IPv6），
   本机程序用非回环地址访问自己也能查到进程名；真正来自其他机器的连接只记对端 IP。
   连接表 TTL 0.75s、进程名
-  按 PID 缓存 10s，失败静默降级为 `-`。经过本地代理时显示的是代理进程，不是最终
+  按 PID 缓存 10s，失败静默降级为 `-`。**TTL 快照里查不到该端口时要强制重扫一次**
+  （2026-12-18 修）：旧逻辑查不到直接判 `unknown`，新起的短连接/连接池刚建的 socket
+  不在 0.75s 前的快照里 → 20:09:59 那条记录 caller 显示 `-`，而相邻请求都是
+  `Trae CN.exe`。强制重扫仍查不到才算真 unknown，且会把 `_table_at` 推到当前，
+  TTL 内不会重复枚举。经过本地代理时显示的是代理进程，不是最终
   客户端进程；远端进程名系统层面无法获取。
 - **服务管理**：子进程 `pythonw -u -m uvicorn app:app --app-dir app --host X --port Y --no-access-log --no-proxy-headers`，
   host/port 每次**重读 config.json**（管理页改端口后托盘也能跟上）。
@@ -2048,7 +2081,7 @@ C:\Python314\python.exe tests\test_auto_router.py     # 48 PASS（虚拟 auto �
 C:\Python314\python.exe tests\test_health_monitor.py  # 40 PASS（迟滞/白名单过滤/不可达503/恢复清熔断/enabled 落地/健康度/安静时段）
 C:\Python314\python.exe tests\test_admin_auth.py      # 48 PASS（登录/会话/改密失效 + 总览多资源池分组）
 C:\Python314\python.exe tests\test_launch_flags.py    # 6 PASS（启动参数含 --no-access-log / --no-proxy-headers）
-C:\Python314\python.exe tests\test_client_origin.py   # 9 PASS（本机进程名/外部 IP 归因）
+C:\Python314\python.exe tests\test_client_origin.py   # 13 PASS（本机进程名/外部 IP 归因/TTL 内新连接强制重扫）
 C:\Python314\python.exe tests\test_model_health.py    # 115 PASS（清单核对/成功率/探测默认关/探失败拦截/冷却/对外列表/健康度/响应耗时/安静时段/虚拟池候选纳入检测）
 C:\Python314\python.exe tests\test_quiet_gate.py     # 18 PASS（跨天/多区间/边界/坏配置按未启用/describe）
 C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/token用量核验/缓存/force/web跳过/URL回退/只收URL标记/失败不误判）
@@ -2148,9 +2181,80 @@ C:\Python314\python.exe tests\test_route_retry_rotation.py # 65 PASS（上游不
   后按用户要求**合并回单一「资源池」页**：一行池切换条 + 默认池/自定义池共用同一套
   模型管理界面（检测加入、排序、拖动、移除、能力/上下文），切换整套刷新、内置池不可删。
   `tests/test_auto_pools.py` 85 PASS（P9 为单页合并断言），全套 43 套测试逐一运行全部通过
-  （`test_auto_router` 75 PASS 无回归）。
+  （`test_auto_router` 75 PASS 无回归）。后续补齐见文末 12-18 两条修订（91 PASS）。
 - 2026-12-18：管理页里「默认资源池」这个叫法全部换成 `auto-router`（切换条第一项、
   内置池优先模型卡、总览「资源池」列徽标、基础设置「全局优先模型」括号说明、
   不可删除的 toast 文案），代码注释与本文档同步；`pool_views[].label` 内置池返回
   `auto-router`（原来叫「默认资源池（内置）」）。改名只动展示文案，配置键名
   `auto_router` / `auto_pools` 与 `poolCur=-1` 的语义没变。
+- 2026-12-18（续）：虚拟池候选的模态能力以前只落在候选自己身上，`model_capabilities()`
+  只读 `model_pool` 条目，导致 coding-plan 的 `MiniMax-M4` 实测 `[text,image]`
+  仍被判「缺图形」跳过。现 `AutoRouter._normalize_candidates()` 保留候选的
+  `capabilities`/`image_data_uri`，`ChannelPool.model_capabilities()` 与
+  `model_supports_data_uri_image()` 合并资源池条目 + 全部虚拟池候选（能力并集、
+  `image_data_uri` 取保守）；选路/动态排序/显式模型校验共用这一处。详见 §3.8.1
+  「候选能力参与选路」。`tests/test_auto_pools.py` 91 PASS（P11 新增 6 条），全套 43 套回归通过。
+- 2026-12-18（续）：来源程序 `caller` 偶发 `-` 修复一并提交：`client_origin.OriginResolver`
+  TTL 快照未命中时强制重扫一次（`tests/test_client_origin.py` 13 PASS）。
+- 2026-12-18（续）：`/v1/models` 虚拟池窗口一律报 389120 —— 因为
+  `_virtual_model_entries()` 取的是整个 `model_pool` 的最小值，而不在 coding-plan 候选里的
+  `dsv4.1-flash@mobilework`(389120) 把 1048576 拖低了；同时 `AutoRouter._normalize_candidates()`
+  把候选自带的 `context_length` 丢了。现改为 `_router_context_min()` 只看**本池候选**
+  （候选自带值优先，缺了回退资源池条目），候选归一化保留 `context_length`。
+  `tests/test_auto_pools.py` 97 PASS（P12 新增 6 条，含「不在候选里的低窗口模型不参与」
+  与「全无实测值时不报窗口」反向对照）。
+
+- 2026-12-22：**「MiniMax-M4 没熔断，平台却显示熔断」**——根因不是它又失败，而是
+  **半开探针被 4xx 探针请求占死后永久卡在 HALF_OPEN**：09:35 前它连续 3 次
+  「Token Plan 用量上限 (2056)」把 minimax 熔断器推到 OPEN（冷却 300s，09:40:20 到期）；
+  到期后翻 HALF_OPEN，`half_open_probes=1`，唯一探针名额被一条请求用掉（`allow()`
+  probes 0→1），但那条请求被 MiniMax 以 **400 `requires adaptive thinking; reasoning
+  effort none is not allowed (2013)`** 拒了——`_decide()` 判 `UPSTREAM_REJECTED`
+  → 不记熔断 → `record_failure` 不动作，**`probes` 永远停在 1**；
+  `peek()` 从此恒返回 False → 选路每次 `_note_skip(..., "熔断中")`、请求历史全显示
+  「MiniMax-M4@minimax：熔断中」，管理页 `provider_runtime` 显示 `half_open`；
+  而实际熔断器 `fails=7` —— 没有「新失败」，只是名额没归还。
+  修法：`_Breaker.release_probe()`（只减 HALF_OPEN 的 probes、不翻状态）+ `_on_failure`
+  在 `breaker=False` 分支归还 + `routes` 在 `CancelledError`/kilo SSE 客户端断开时归还
+  （`hasattr` 防御 FakePool）。**「半开探测中」与「熔断中」文案分开**：
+  `AutoRouter._breaker_skip_reason()` half_open→「半开探测中」、open→「熔断中」
+  （OPEN 时 `peek` 因 `_roll_over_locked` 不会翻）。`tests/test_pool_logic.py` 59 PASS
+  （S11 新增 10 条，反向对照去掉归还会转红 1 条）；全套 44 套回归通过。
+  运维兜底：管理页「复位熔断器」`POST /admin/api/breaker/reset` 或等下一次探针成功。
+
+- 2026-12-23：**管理页去掉 1180px 限宽，铺满浏览器宽度；表格单元格默认不换行**。
+  `.wrap` 原 `max-width:1180px; margin:0 auto` 让 1920 屏两边各空 ~370px；改 `width:100%`，
+  只留 `padding:24px 20px 60px`。`th, td` 原只给 `th` 加 `white-space:nowrap`，现在
+  `td` 也默认 nowrap，长文本列改用 `td.wrapcell`（`white-space:normal; word-break:break-word`）
+  配 `max-width`：请求历史跳过原因(300px)/错误(240px)、后台任务标题(520px)、供应商可达性检测(340px)/
+  最近错误(420px)、供应商模型清单(420px)、检测模型说明(520px)。原 `word-break:break-all`
+  会在窄列里把英文/型号名从中间硬拆，改 `break-word` 只在超宽时整体折行。
+  表格外层卡片 `padding:0;overflow:hidden` → `padding:0;overflow-x:auto`：全宽后列更宽，
+  窄窗口时横向滚动而不是被 `overflow:hidden` 裁掉。`.fields-2/.fields-3` 从固定 2/3 列改
+  `repeat(auto-fit, minmax(320px/280px, 1fr))`，宽屏自动多列、窄屏自动收敛，表单不被挤成细条。
+  纯 `admin.html` 改动，每请求现读盘，**不用重启**。已跑 `test_auto_pools` 97 /
+  `test_admin_auth` 48 / `test_zhanlu_kilo_typewriter` 32 全过。
+
+- 2026-12-23（续）：**管理页加左侧状态色条**（参照 NetPivot 变更中心事件卡的 4px 实色左边框）。
+  CSS：`.tone { --tone:var(--border); border-left:4px solid var(--tone); }` + `.tone-ok/-warn/-err/-info/-muted`
+  （绿 #16a34a / 琥珀 #f59e0b / 红 #dc2626 / 蓝 #2563eb / 灰 #94a3b8，与 .badge/.chip 同源）；
+  表格行用 `tr.tone-row.tone-*`（`td:first-child { border-left:3px solid var(--tone); }`，不占整行高度）；
+  `.okbox`/`.errbox` 各加同色左边框。落点：总览统计卡（成功率≥95 绿、≥80 琥珀、否则红；
+  可用供应商 全好/部分/全挂；可达性监测 开启运行/未运行/停用；安静时段 无效红/安静中蓝/启用绿/未启用灰；
+  动态排序 关灰/冻结蓝/运行时绿；Token 类固定蓝。请求历史**失败行红、亲和失效琥珀，成功行不加条**
+  ——20 行/页全绿会太吵）；资源池总览表行（已上线绿/部分可用琥珀/全不可用红/停用灰/虚拟蓝）；
+  供应商状态表行（停用灰 / 熔断或不可用红 / 半开琥珀 / 正常绿）；后台任务行（运行中琥珀）；
+  资源池 `.pool-item`（停用灰 / 任一供应商熔断·风控·不可达红 / 半开·未知·禁用琥珀 / 全正常绿）；
+  供应商配置表行（停用灰 / 启用绿）。
+  改完 `admin.html` 仍纯 CRLF；脚本 `node --check` 通过；实网 GET /admin 含新样式（不用重启）；
+  `test_auto_pools` 97 / `test_admin_auth` 48 / `test_zhanlu_kilo_typewriter` 32 全过。
+
+- 2026-12-23（续二）：**基础设置 / 资源池页各子区域卡片也挂左侧状态色条**。
+  新增 `.tone-violet { --tone:#7c3aed }`（策略类：动态排序、池优先模型、自定义池设置）。
+  HTML 卡片加 `id`：`card-global`(蓝) / `card-hc` / `card-mh`(启用绿、启用但线程没起琥珀、停用灰) /
+  `card-dyn`(启用紫、关灰) / `card-quiet`(非法时段红、安静中蓝、启用绿、关灰) /
+  `card-rr`(启用绿、关灰) / `card-save`·`card-addr`·`card-probe`(蓝) / `card-pool-list`(按池内行汇总：
+  全正常绿、有半开/未知琥珀、有熔断/风控/不可达红、空池灰)；`builtin-preferred` 有本池名单紫 / 留空沿用全局蓝 / `-` 灰；
+  `vpool-settings` 启用绿 / 停用灰。运行时状态由 `loadOverview()` 存 `window.moduleLive`
+  （hcRunning / mhRunning / quietActive / quietInvalid），`applyCardTones()` 在 loadOverview 与 loadConfig 后统一刷。
+  改完 `admin.html` 仍纯 CRLF、`node --check` 通过、实网 GET /admin 已含新 id/类；全套 43 套测试回归通过。

@@ -84,6 +84,19 @@ class _Breaker:
                 return False
             return self.probes < self.half_open_probes
 
+    def release_probe(self):
+        """归还一个半开探针名额（请求没走到熔断判定时用）。
+
+        场景：HALF_OPEN 只放行 half_open_probes 个探针；若该请求最终是
+        请求本身的问题（4xx UPSTREAM_REJECTED）、软失败或客户端提前断开，
+        record_failure 不会给熔断器记账——若不归还名额，probes 永远停在
+        限额上，通道卡死在 HALF_OPEN：选路每次都被判「熔断中」，再也没有
+        请求能来探活恢复。只减计数、不翻状态（CLOSED 无意义）。
+        """
+        with self.lock:
+            if self.state == HALF_OPEN and self.probes > 0:
+                self.probes -= 1
+
     def record_success(self):
         with self.lock:
             self.fails = 0
@@ -191,18 +204,61 @@ class ChannelPool:
             return True
         return bool(mh.is_model_usable(model, cid))
 
+    def _virtual_candidate_meta(self, model):
+        """虚拟池候选里该模型的实测元数据（所有池取并集）。
+
+        同一模型在资源池条目和多个虚拟池候选里各存一份展示元数据；
+        旧页面保存时可能只刷新了其中一份。能力按并集（任一处测出就算），
+        image_data_uri 取最保守值（任一处明确不支持就不算支持）。
+        返回 (caps_set, data_uri_or_None)。
+        """
+        key = str(model or "").strip()
+        caps, data_uri = set(), None
+        routers = [getattr(self, "auto_router", None)]
+        routers += list(getattr(self, "auto_pools", None) or [])
+        for router in routers:
+            if router is None:
+                continue
+            for cand in (getattr(router, "candidates", None) or []):
+                if str(cand.get("model") or "").strip() != key:
+                    continue
+                c_caps = cand.get("capabilities")
+                if isinstance(c_caps, (list, tuple, set)):
+                    caps |= {str(c).strip().lower() for c in c_caps if str(c).strip()}
+                if "image_data_uri" in cand:
+                    ok = cand.get("image_data_uri") is not False
+                    data_uri = ok if data_uri is None else (data_uri and ok)
+        return caps, data_uri
+
     def model_capabilities(self, model):
-        """资源池登记的能力集合，至少含 text；兼容旧 multimodal 布尔。"""
+        """资源池登记的能力集合，至少含 text；兼容旧 multimodal 布尔。
+
+        同一模型在虚拟池候选里记录了实测能力时一并采纳（并集）：
+        「这个模型支持图形」是全池共有的事实，不该因为资源池条目没刷新
+        就把它从自动选路里当成纯文本跳过（2026-12-18 MiniMax-M4 缺图形）。
+        """
         item = self.model_pool.get(str(model or "").strip()) or {}
         caps = item.get("capabilities")
         if isinstance(caps, list) and caps:
-            return set(str(c).strip().lower() for c in caps)
-        return {"text", "image"} if item.get("multimodal") is True else {"text"}
+            merged = set(str(c).strip().lower() for c in caps)
+        else:
+            merged = {"text", "image"} if item.get("multimodal") is True else {"text"}
+        extra, _ = self._virtual_candidate_meta(model)
+        if extra:
+            merged |= extra
+        return merged
 
     def model_supports_data_uri_image(self, model):
-        """该模型能否收内联 data URI 图片；缺省 True（兼容老配置）。"""
+        """该模型能否收内联 data URI 图片；缺省 True（兼容老配置）。
+
+        资源池条目与虚拟池候选都记了该值时取保守口径：任一处说不收就不收。
+        """
         item = self.model_pool.get(str(model or "").strip()) or {}
-        return item.get("image_data_uri", True) is not False
+        ok = item.get("image_data_uri", True) is not False
+        _, extra = self._virtual_candidate_meta(model)
+        if extra is not None:
+            ok = ok and extra
+        return ok
 
     def health_snapshot(self, cid):
         m = self.health_monitor
@@ -336,6 +392,10 @@ class ChannelPool:
         switch, breaker = self._decide(exc)
         if breaker:
             self._breakers[a.cid].record_failure()
+        else:
+            # 请求自身问题/软失败/瞬态：不计熔断，但必须归还半开探针名额，
+            # 否则 HALF_OPEN 探针被这一次用掉后永久卡住（2026-12-22 MiniMax-M4）。
+            self._breakers[a.cid].release_probe()
         return switch
 
     # ---------------------------------------------------------------- 主入口
@@ -421,6 +481,12 @@ class ChannelPool:
         """对应通道当前是否放行（半开源会限流探针次数）。"""
         b = self._breakers.get(cid)
         return b.allow() if b else True
+
+    def release_probe(self, cid) -> None:
+        """归还半开探针（请求被取消/未完成时由路由层调用，不计成功也不计失败）。"""
+        b = self._breakers.get(cid)
+        if b is not None:
+            b.release_probe()
 
     def pin_key(self, key, cid):
         """会话亲和钉住：key -> 通道 cid（由路由层在通道成功时调用）。"""
