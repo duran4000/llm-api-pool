@@ -10,6 +10,7 @@ llm-api-pool 应用入口
 import json
 import os
 import sys
+import threading
 import time
 
 from pathlib import Path
@@ -278,6 +279,12 @@ def create_app():
             HEALTH_MONITOR.start()
         if MODEL_HEALTH is not None:
             MODEL_HEALTH.start()
+        # 元数据预热：/healthz→list_models 与请求主链→supports_model 不再
+        # 同步联网（缓存过期时后台刷新，避免 healthz 卡超时触发托盘自愈重启）。
+        # 这里后台拉一次，让新模型在启动后即进入静态表之外的发现缓存。
+        for a in (POOL.adapters if POOL else []):
+            if getattr(a, "kind", "") in ("zhanlu", "zhanlu_kilo"):
+                threading.Thread(target=a.provider_meta, daemon=True).start()
 
     @app.on_event("shutdown")
     def _stop_health_monitor():

@@ -1001,19 +1001,23 @@ async def _zhanlu_stream_with_heartbeat(adapter, attempt_body, attempt_model,
 
 @router.get("/healthz")
 def healthz(request: Request):
+    # 托盘每 3 秒靠它判活，必须毫秒级返回：绝不调 pool.snapshot() 遍历适配器
+    # 做 list_models()/health()——zhanlu_kilo 的元数据可达 9MB、20s，一旦把
+    # healthz 卡超时，托盘 should_heal 就判「已停止」并自愈重启（2026-12-30）。
     pool = request.app.state.pool
-    adapters = pool.snapshot()["adapters"]
-    ok_count = sum(1 for a in adapters if a["health"]["ok"])
+    adapters = getattr(pool, "adapters", ()) or ()
+    hc = pool.health_monitor.describe() if pool.health_monitor else None
+    down = set((hc or {}).get("down") or ())
     return {
         "status": "ok",
         "service": "llm-api-pool",
         "channels": len(adapters),
-        "channels_ok": ok_count,
+        "channels_ok": sum(1 for a in adapters if getattr(a, "cid", None) not in down),
         "pool": {
             "fail_threshold": pool.fail_threshold,
             "cooldown": pool.cooldown,
         },
-        "health_check": pool.health_monitor.describe() if pool.health_monitor else None,
+        "health_check": hc,
         "time": int(time.time()),
     }
 

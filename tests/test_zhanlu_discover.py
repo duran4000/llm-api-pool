@@ -114,6 +114,7 @@ def t_direct():
             "usage": {"prompt_tokens": 1, "completion_tokens": 1}}))
 
     b = make_direct(post)
+    b.provider_meta()  # 预热元数据（启动时由 app.py 后台线程完成）
     out, model, usage = b.chat({"model": "kimi-k3.1-pro",
                                 "messages": [{"role": "user", "content": "hi"}]},
                                stream=False)

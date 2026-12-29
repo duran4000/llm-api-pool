@@ -64,6 +64,10 @@ class ZhanluAdapter(Adapter):
         self._meta_lock = threading.Lock()
         self._meta = None
         self._meta_ts = 0.0
+        # 元数据刷新单独一把锁：网络 I/O 绝不持 _meta_lock，避免 /healthz
+        # 调 list_models() 时被 20s 的同步 HTTP 卡住（托盘判「已停止」自愈重启）。
+        self._meta_refresh_lock = threading.Lock()
+        self._meta_refreshing = False
 
     @classmethod
     def from_config(cls, cid, ch):
@@ -81,14 +85,15 @@ class ZhanluAdapter(Adapter):
 
     # ---------------------------------------------------------------- 模型
 
-    def discovered_models(self, fetch=True):
+    def discovered_models(self, fetch=True, async_refresh=False):
         """官方元数据里的模型 {短名: modelID}（含配置表之外的新模型）。
 
         网关 /gateway/v1/model/info 新上线模型（如 moma/kimi-k3.1-pro）时，
         不改代码也能在这里发现。排除智能路由 moma/auto（无独立模型名）。
         fetch=False 只读已缓存元数据（不触网）；元数据不可用时返回 {}。
         """
-        meta = (self.provider_meta() if fetch else self._meta) or {}
+        meta = (self.provider_meta(async_refresh=async_refresh)
+                if fetch else self._meta) or {}
         out = {}
         for mid in meta:
             if not isinstance(mid, str) or not mid.strip():
@@ -104,10 +109,11 @@ class ZhanluAdapter(Adapter):
             out[short] = key
         return out
 
-    def full_model_table(self, fetch=True):
+    def full_model_table(self, fetch=True, async_refresh=False):
         """配置 model_table ∪ 官方元数据发现的新模型（配置表优先，顺序稳定）。"""
         out = dict(self.model_table)
-        for short, mid in (self.discovered_models(fetch=fetch) or {}).items():
+        for short, mid in (self.discovered_models(
+                fetch=fetch, async_refresh=async_refresh) or {}).items():
             out.setdefault(short, mid)
         return out
 
@@ -119,7 +125,7 @@ class ZhanluAdapter(Adapter):
         for short, mid in self.model_table.items():
             if mid == key or mid.endswith("/" + key):
                 return short, mid
-        table = self.full_model_table(fetch=True)
+        table = self.full_model_table(fetch=True, async_refresh=True)
         if key in table:
             return key, table[key]
         for short, mid in table.items():
@@ -131,53 +137,83 @@ class ZhanluAdapter(Adapter):
         short, _ = self._resolve(model)
         return short is not None
 
-    def provider_meta(self, max_age=3600.0):
+    def _fetch_meta(self):
+        """拉取并写缓存。只持 _meta_refresh_lock，不持 _meta_lock 做网络 I/O。"""
+        out = {}
+        try:
+            url = self._auth.model_gateway() + "/gateway/v1/model/info"
+            headers = self._auth.auth_headers("GET", url)
+            status, data = self._get_json(url, headers)
+            if status == 200 and isinstance(data, dict):
+                for row in (data.get("data") or []):
+                    if not isinstance(row, dict):
+                        continue
+                    mid = row.get("model_name")
+                    info = row.get("model_info") or {}
+                    if not mid or not isinstance(info, dict):
+                        continue
+                    limit = info.get("limit") or {}
+                    mod = info.get("modalities") or {}
+                    inp = mod.get("input") or []
+                    if isinstance(inp, dict):
+                        inp_set = {str(k).lower() for k, v in inp.items() if v}
+                    elif isinstance(inp, (list, tuple)):
+                        inp_set = {str(x).lower() for x in inp}
+                    else:
+                        inp_set = set()
+                    out[mid] = {
+                        "context": int(limit.get("context") or 0) or None,
+                        "output": int(limit.get("output") or 0) or None,
+                        "input": {k: (k in inp_set) for k in (
+                            "text", "image", "audio", "video", "pdf")},
+                    }
+                log.info("直连 /gateway/v1/model/info meta: %d models", len(out))
+            else:
+                log.warning("直连 model/info meta: HTTP %s", status)
+        except Exception as exc:  # noqa: BLE001 - 元数据不可用不能挡住主流程
+            log.warning("直连 model/info meta failed: %r", exc)
+        with self._meta_lock:
+            self._meta, self._meta_ts = out, time.time()
+        return out
+
+    def _refresh_meta_bg(self):
+        try:
+            self._fetch_meta()
+        finally:
+            with self._meta_refresh_lock:
+                self._meta_refreshing = False
+
+    def provider_meta(self, max_age=3600.0, async_refresh=False):
         """从直连网关 GET /gateway/v1/model/info 读官方模型元数据，按 modelID 索引。
 
         该端点给出每个模型的 limit.{context,output} 与 modalities.input，
         供上下文实测、模型列表、能力探测共用（zl.exe 客户端自己也是读它）。
         失败返回 {}，绝不阻断正常请求；空结果只缓存 60s 便于自愈。
+
+        async_refresh=True（/healthz→list_models、请求主链→supports_model 用）：
+        缓存过期时立即返回旧缓存/{}，另起守护线程刷新，绝不阻塞调用方。
         """
         with self._meta_lock:
             now = time.time()
-            if self._meta is not None and now - self._meta_ts < (
-                    max_age if self._meta else 60.0):
-                return self._meta
-            out = {}
-            try:
-                url = self._auth.model_gateway() + "/gateway/v1/model/info"
-                headers = self._auth.auth_headers("GET", url)
-                status, data = self._get_json(url, headers)
-                if status == 200 and isinstance(data, dict):
-                    for row in (data.get("data") or []):
-                        if not isinstance(row, dict):
-                            continue
-                        mid = row.get("model_name")
-                        info = row.get("model_info") or {}
-                        if not mid or not isinstance(info, dict):
-                            continue
-                        limit = info.get("limit") or {}
-                        mod = info.get("modalities") or {}
-                        inp = mod.get("input") or []
-                        if isinstance(inp, dict):
-                            inp_set = {str(k).lower() for k, v in inp.items() if v}
-                        elif isinstance(inp, (list, tuple)):
-                            inp_set = {str(x).lower() for x in inp}
-                        else:
-                            inp_set = set()
-                        out[mid] = {
-                            "context": int(limit.get("context") or 0) or None,
-                            "output": int(limit.get("output") or 0) or None,
-                            "input": {k: (k in inp_set) for k in (
-                                "text", "image", "audio", "video", "pdf")},
-                        }
-                    log.info("直连 /gateway/v1/model/info meta: %d models", len(out))
-                else:
-                    log.warning("直连 model/info meta: HTTP %s", status)
-            except Exception as exc:  # noqa: BLE001 - 元数据不可用不能挡住主流程
-                log.warning("直连 model/info meta failed: %r", exc)
-            self._meta, self._meta_ts = out, now
-            return out
+            fresh = self._meta is not None and now - self._meta_ts < (
+                max_age if self._meta else 60.0)
+            cached = self._meta
+        if fresh:
+            return cached
+        if async_refresh:
+            with self._meta_refresh_lock:
+                if not self._meta_refreshing:
+                    self._meta_refreshing = True
+                    threading.Thread(target=self._refresh_meta_bg,
+                                     daemon=True).start()
+            return cached or {}
+        with self._meta_refresh_lock:
+            with self._meta_lock:
+                now = time.time()
+                if self._meta is not None and now - self._meta_ts < (
+                        max_age if self._meta else 60.0):
+                    return self._meta
+            return self._fetch_meta()
 
     def meta_for(self, client_model):
         """按对外模型名取该模型的官方元数据；不可用时返回 None。"""
@@ -210,8 +246,8 @@ class ZhanluAdapter(Adapter):
 
     def list_models(self):
         now = 1795659844
-        meta = self.provider_meta()
-        table = self.full_model_table()
+        meta = self.provider_meta(async_refresh=True)
+        table = self.full_model_table(fetch=True, async_refresh=True)
         return [
             {"id": short, "object": "model", "created": now,
              "owned_by": "zhanlu",

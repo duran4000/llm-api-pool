@@ -2167,9 +2167,10 @@ C:\Python314\python.exe tests\test_zhanlu_discover.py # 45 PASS（直连元数�
 C:\Python314\python.exe tests\test_anthropic_compat.py # 100 PASS（Anthropic Messages 兼容层：请求/响应/SSE 映射 + /v1/messages 端到端 + 鉴权/停用门禁/统计口径）
 ```
 
-> 完整清单：`tests/` 现有 **46** 个 `test_*.py`，2026-12-29 全量逐一运行通过；
+> 完整清单：`tests/` 现有 **47** 个 `test_*.py`，2026-12-30 全量逐一运行通过；
 > 新增回归见 `test_zhanlu_discover.py`（zhanlu 动态模型发现，见文末 2026-12-24 修订）、
-> `test_anthropic_compat.py`（3.15 Anthropic 兼容层）与 `test_win_loop.py`（3.16 accept 韧性）。
+> `test_anthropic_compat.py`（3.15 Anthropic 兼容层）、`test_win_loop.py`（3.16 accept 韧性）
+> 与 `test_meta_async.py`（3.17 元数据非阻塞刷新）。
 
 > 必须用 `C:\Python314\python.exe`（带 fastapi 等依赖）。
 
@@ -2423,3 +2424,38 @@ Windows 上客户端连上后立刻 RST（常见于连接池探测/客户端超�
 10035（端口占着但不 accept）、healthz 全超时；带 win_loop 后风暴中/风暴后 healthz
 均 200、connect_ex 0、日志只有 `accept 瞬时失败…后重挂监听`。
 `tests/test_win_loop.py` 17 PASS（含真实 proactor loop 的 RST 风暴重挂用例）。
+
+### 3.17 元数据缓存过期不得阻塞 /healthz 与请求主链（2026-12-30 新增）
+
+**现象**：3.16 的 `--loop` 生效后（`Accept failed` 停在历史 2 条，`winerror=64`
+重挂日志正常），01:02 / 01:08 仍各自愈重启两次，之后托盘持续「运行中（异常）/已停止」
+抖动。日志对应时刻有 `zl /provider meta failed: UpstreamError("Zhanlu serve 超时")`
+以及 `供应商 jiutian / strata 可达性变化：不可达（timed out）`。
+
+**根因**：`zhanlu` / `zhanlu_kilo` 的 `provider_meta()` 缓存 `max_age=3600`（1 小时），
+过期后在 `_meta_lock` 内同步发 HTTP（`_META_TIMEOUT=20s`；`/provider` 约 9MB）。
+这条路径被两处高频调用踩中：
+- `/healthz` → `pool.snapshot()` → `a.list_models()` → `provider_meta()`；
+- 请求主链 → `auto_router.build_chain` / `routes._pick_model` → `a.supports_model()` →
+  `zhanlu._resolve()` → `full_model_table(fetch=True)` → `provider_meta()`。
+缓存每小时到期时，一次 20s 同步 HTTP 就把 healthz 卡到超时，托盘 `should_heal`
+连续 6 轮判「已停止」→ 自愈重启。这就是「一小时两次」的来源（3.16 只治了 accept，
+没治这条同步阻塞）。
+
+**修复**：
+- 两个适配器各加 `_meta_refresh_lock` / `_meta_refreshing`，把拉取逻辑抽成 `_fetch_meta()`：
+  **只在刷新锁内做网络 I/O，完成后短暂持 `_meta_lock` 写缓存**；缓存读取永不堵在 HTTP 上。
+- `provider_meta(max_age=3600.0, async_refresh=False)`：默认同步（管理页/探测显式调用
+  语义不变）；`async_refresh=True` 时缓存过期立即返回旧缓存/`{}` 并起守护线程刷新，
+  去重由 `_meta_refreshing` 保证，失败仍只缓存 60s 便于自愈。
+- `list_models()` 与 `zhanlu._resolve()` 走 `async_refresh=True`，所以 `/healthz`
+  与请求主链永不同步联网。
+- `app.py` `@app.on_event("startup")` 后台预热一次 `provider_meta()`，让新模型在启动后
+  即进入发现缓存；缓存过期后由后台刷新自动更新（动态发现语义保留）。
+- `/healthz` 改为**纯内存轻量探针**：不再调 `pool.snapshot()` 遍历适配器做
+  `list_models()`/`health()`，只按 `health_monitor.describe()` 的 `down` 集合算
+  `channels`/`channels_ok`。托盘判活链路从此与任何适配器 I/O 彻底解耦。
+
+**验证**：`tests/test_meta_async.py` 13 PASS（慢 HTTP 夹具下 `list_models()` /
+`supports_model()` 均在 0.1s 内返回，刷新期间 `_meta_lock` 不争用，后台完成后新模型可见，
+且只刷新一次）；`test_zhanlu_discover.py` 45 PASS。

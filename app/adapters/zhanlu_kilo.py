@@ -249,6 +249,10 @@ class ZhanluKiloAdapter(Adapter):
         self._meta_lock = threading.Lock()
         self._meta = None
         self._meta_ts = 0.0
+        # 元数据刷新单独一把锁：网络 I/O 绝不持 _meta_lock，避免 /healthz
+        # 调 list_models() 时被 20s 的 /provider 卡住（托盘判「已停止」自愈重启）。
+        self._meta_refresh_lock = threading.Lock()
+        self._meta_refreshing = False
         self._last_start_error = ""
         self._job = None  # Windows Job Object 句柄；KILL_ON_JOB_CLOSE 兜底回收
         # 正常退出时主动回收；被强杀/崩溃时靠 Job Object 由 OS 回收。
@@ -616,7 +620,47 @@ class ZhanluKiloAdapter(Adapter):
         short, _ = self._resolve(model)
         return short is not None
 
-    def provider_meta(self, max_age=3600.0):
+    def _fetch_meta(self):
+        """拉取并写缓存。只持 _meta_refresh_lock，不持 _meta_lock 做网络 I/O。"""
+        out = {}
+        try:
+            base, auth = self._ensure_server()
+            raw = self._request("GET", "/provider", auth=auth,
+                                base=base, timeout=20)
+            rows = (raw.get("all") or []) if isinstance(raw, dict) else []
+            for p in rows:
+                if not isinstance(p, dict) or p.get("id") != "zhanlu":
+                    continue
+                for mid, info in (p.get("models") or {}).items():
+                    if not isinstance(info, dict):
+                        continue
+                    caps = info.get("capabilities") or {}
+                    inp = caps.get("input") or {}
+                    limit = info.get("limit") or {}
+                    out[mid] = {
+                        "context": int(limit.get("context") or 0) or None,
+                        "output": int(limit.get("output") or 0) or None,
+                        "input": {k: bool(inp.get(k))
+                                  for k in ("text", "image", "audio", "video", "pdf")},
+                        "attachment": bool(caps.get("attachment")),
+                        "variants": sorted((info.get("variants") or {}).keys()),
+                    }
+                break
+            log.info("zl /provider meta: %d models", len(out))
+        except Exception as exc:  # noqa: BLE001 - 元数据不可用不能挡住主流程
+            log.warning("zl /provider meta failed: %r", exc)
+        with self._meta_lock:
+            self._meta, self._meta_ts = out, time.time()
+        return out
+
+    def _refresh_meta_bg(self):
+        try:
+            self._fetch_meta()
+        finally:
+            with self._meta_refresh_lock:
+                self._meta_refreshing = False
+
+    def provider_meta(self, max_age=3600.0, async_refresh=False):
         """从 zl serve GET /provider 读官方模型元数据，按 modelID 索引。
 
         /provider 是 zl CLI 自带的权威端点（约 9MB，含 331 个 provider），
@@ -624,41 +668,31 @@ class ZhanluKiloAdapter(Adapter):
         capabilities.input.{text,image,audio,video,pdf}。用来替代手写的
         _CONTEXT_DEFAULT 和「发极小请求猜能力」的假阴性探测。
         失败返回 {}，绝不阻断正常请求；空结果只缓存 60s 便于自愈。
+
+        async_refresh=True（/healthz→list_models 用）：缓存过期时立即返回旧
+        缓存/{}，另起守护线程刷新，绝不阻塞调用方。
         """
         with self._meta_lock:
             now = time.time()
-            if self._meta is not None and now - self._meta_ts < (
-                    max_age if self._meta else 60.0):
-                return self._meta
-            out = {}
-            try:
-                base, auth = self._ensure_server()
-                raw = self._request("GET", "/provider", auth=auth,
-                                    base=base, timeout=20)
-                rows = (raw.get("all") or []) if isinstance(raw, dict) else []
-                for p in rows:
-                    if not isinstance(p, dict) or p.get("id") != "zhanlu":
-                        continue
-                    for mid, info in (p.get("models") or {}).items():
-                        if not isinstance(info, dict):
-                            continue
-                        caps = info.get("capabilities") or {}
-                        inp = caps.get("input") or {}
-                        limit = info.get("limit") or {}
-                        out[mid] = {
-                            "context": int(limit.get("context") or 0) or None,
-                            "output": int(limit.get("output") or 0) or None,
-                            "input": {k: bool(inp.get(k))
-                                      for k in ("text", "image", "audio", "video", "pdf")},
-                            "attachment": bool(caps.get("attachment")),
-                            "variants": sorted((info.get("variants") or {}).keys()),
-                        }
-                    break
-                log.info("zl /provider meta: %d models", len(out))
-            except Exception as exc:  # noqa: BLE001 - 元数据不可用不能挡住主流程
-                log.warning("zl /provider meta failed: %r", exc)
-            self._meta, self._meta_ts = out, now
-            return out
+            fresh = self._meta is not None and now - self._meta_ts < (
+                max_age if self._meta else 60.0)
+            cached = self._meta
+        if fresh:
+            return cached
+        if async_refresh:
+            with self._meta_refresh_lock:
+                if not self._meta_refreshing:
+                    self._meta_refreshing = True
+                    threading.Thread(target=self._refresh_meta_bg,
+                                     daemon=True).start()
+            return cached or {}
+        with self._meta_refresh_lock:
+            with self._meta_lock:
+                now = time.time()
+                if self._meta is not None and now - self._meta_ts < (
+                        max_age if self._meta else 60.0):
+                    return self._meta
+            return self._fetch_meta()
 
     def meta_for(self, client_model):
         """按对外模型名取该模型的官方元数据；不可用时返回 None。"""
@@ -669,7 +703,7 @@ class ZhanluKiloAdapter(Adapter):
 
     def list_models(self):
         now = 1795659844
-        meta = self.provider_meta()
+        meta = self.provider_meta(async_refresh=True)
         table = self.full_model_table(fetch=False)
         return [
             {"id": short, "object": "model", "created": now,
