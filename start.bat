@@ -19,7 +19,7 @@ if exist ".run\pool.pid" (
 )
 
 echo [INFO] starting llm-api-pool @ http://0.0.0.0:8090 ...
-start "llm-api-pool" /min pythonw -m uvicorn app:app --host 0.0.0.0 --port 8090 --app-dir app --no-access-log --no-proxy-headers
+start "llm-api-pool" /min pythonw -m uvicorn app:app --host 0.0.0.0 --port 8090 --app-dir app --no-access-log --no-proxy-headers --loop win_loop:accept_retry_loop
 echo [INFO] started in background, app log: %APPDATA%\llm-api-pool\logs\pool.err.log
 
 timeout /t 2 /nobreak >nul

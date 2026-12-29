@@ -205,10 +205,15 @@ class BridgeService:
         # 导致网段白名单把本地请求判成外部 -> 404，业务日志也记不到。
         # --no-access-log：pool.log 里 93% 是 /healthz 与 /admin/api/overview 轮询，
         # 业务请求明细已在 logs/recent_requests.json（固定 200 条），无需重复记。
+        # --loop win_loop:accept_retry_loop：CPython 的 proactor 在 AcceptEx
+        # 瞬时失败(客户端连上即 RST，WinError 64)时会直接关监听 socket -> 端口
+        # 还占着但不再 accept，/healthz 全超时，托盘判「已停止」自愈重启。
+        # 该自定义 loop 只重挂 accept，不关 socket。缺了它线上会莫名自愈重启。
         return [py, "-u", "-m", "uvicorn",
                 "app:app", "--host", host, "--port", str(port),
                 "--app-dir", APP_DIR, "--log-level", "info",
-                "--no-access-log", "--no-proxy-headers"]
+                "--no-access-log", "--no-proxy-headers",
+                "--loop", "win_loop:accept_retry_loop"]
 
     def start(self):
         with self.lock:

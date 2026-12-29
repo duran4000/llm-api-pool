@@ -21,7 +21,7 @@ copy config.example.json config.json   # 填通道凭据
 | 方式 | 命令 / 操作 | 说明 |
 |---|---|---|
 | 托盘 | 双击 `启动托盘.bat` | 推荐。系统托盘字母 L 图标，右键菜单可开关机自启、重启/退出服务 |
-| 前台 | `python -m uvicorn app:app --app-dir app --host 127.0.0.1 --port 8090 --no-access-log --no-proxy-headers` | 调试用 |
+| 前台 | `python -m uvicorn app:app --app-dir app --host 127.0.0.1 --port 8090 --no-access-log --no-proxy-headers --loop win_loop:accept_retry_loop` | 调试用 |
 | 后台 | `start.bat` | 后台 + pid 防重，应用日志在 `logs\pool.err.log` |
 
 健康检查：`curl http://127.0.0.1:8090/healthz`
@@ -41,6 +41,7 @@ llm-api-pool/
     factory.py        # 按 config.channels 构建 Adapter 实例
     routes.py         # OpenAI 兼容路由（/v1/*，/healthz）+ Anthropic /v1/messages 兼容入口
     anthropic_compat.py  # Anthropic <-> OpenAI 协议翻译（请求/响应/SSE），不碰选路
+    win_loop.py       # Windows proactor 补丁：accept 瞬时失败不关监听 socket
     admin_routes.py   # 管理端点（仅本机，/admin*）
     config_editor.py  # 配置校验/密钥合并/原子写/脱敏
     quiet_gate.py     # 安静时段判据（跨天/多区间/坏配置按未启用）
@@ -2137,8 +2138,8 @@ end_turn`、usage 35/28；流式事件序列完整、文本「你好」、最近
   `Trae CN.exe`。强制重扫仍查不到才算真 unknown，且会把 `_table_at` 推到当前，
   TTL 内不会重复枚举。经过本地代理时显示的是代理进程，不是最终
   客户端进程；远端进程名系统层面无法获取。
-- **服务管理**：子进程 `pythonw -u -m uvicorn app:app --app-dir app --host X --port Y --no-access-log --no-proxy-headers`，
-  host/port 每次**重读 config.json**（管理页改端口后托盘也能跟上）。
+- **服务管理**：子进程 `pythonw -u -m uvicorn app:app --app-dir app --host X --port Y --no-access-log --no-proxy-headers --loop win_loop:accept_retry_loop`，
+  host/port 每次**重读 config.json**（管理页改端口后托盘也能跟上）。`--loop` 见 §3.16，缺了它线上会莫名自愈重启。
   退出 = 终止子进程 + 若端口仍被占则 `taskkill`（含非自己拉起的旧进程）。
 - **开机自启**：HKCU `...\CurrentVersion\Run` 写入
   `"C:\Python314\pythonw.exe" "E:\Opengpt\llm-api-pool\tray.py"`（无管理员权限）。
@@ -2156,6 +2157,7 @@ C:\Python314\python.exe tests\test_auto_router.py     # 48 PASS（虚拟 auto �
 C:\Python314\python.exe tests\test_health_monitor.py  # 40 PASS（迟滞/白名单过滤/不可达503/恢复清熔断/enabled 落地/健康度/安静时段）
 C:\Python314\python.exe tests\test_admin_auth.py      # 48 PASS（登录/会话/改密失效 + 总览多资源池分组）
 C:\Python314\python.exe tests\test_launch_flags.py    # 6 PASS（启动参数含 --no-access-log / --no-proxy-headers）
+C:\Python314\python.exe tests\test_win_loop.py       # 17 PASS（accept 瞬时失败不关监听：错误表/启动参数/loop 源码/真实 RST 风暴）
 C:\Python314\python.exe tests\test_client_origin.py   # 13 PASS（本机进程名/外部 IP 归因/TTL 内新连接强制重扫）
 C:\Python314\python.exe tests\test_model_health.py    # 115 PASS（清单核对/成功率/探测默认关/探失败拦截/冷却/对外列表/健康度/响应耗时/安静时段/虚拟池候选纳入检测）
 C:\Python314\python.exe tests\test_quiet_gate.py     # 18 PASS（跨天/多区间/边界/坏配置按未启用/describe）
@@ -2165,9 +2167,9 @@ C:\Python314\python.exe tests\test_zhanlu_discover.py # 45 PASS（直连元数�
 C:\Python314\python.exe tests\test_anthropic_compat.py # 100 PASS（Anthropic Messages 兼容层：请求/响应/SSE 映射 + /v1/messages 端到端 + 鉴权/停用门禁/统计口径）
 ```
 
-> 完整清单：`tests/` 现有 **45** 个 `test_*.py`，2026-12-29 全量逐一运行通过；
-> 新增回归见 `test_zhanlu_discover.py`（zhanlu 动态模型发现，见文末 2026-12-24 修订）与
-> `test_anthropic_compat.py`（3.15 Anthropic 兼容层）。
+> 完整清单：`tests/` 现有 **46** 个 `test_*.py`，2026-12-29 全量逐一运行通过；
+> 新增回归见 `test_zhanlu_discover.py`（zhanlu 动态模型发现，见文末 2026-12-24 修订）、
+> `test_anthropic_compat.py`（3.15 Anthropic 兼容层）与 `test_win_loop.py`（3.16 accept 韧性）。
 
 > 必须用 `C:\Python314\python.exe`（带 fastapi 等依赖）。
 
@@ -2384,3 +2386,40 @@ C:\Python314\python.exe tests\test_anthropic_compat.py # 100 PASS（Anthropic Me
   `kimi-k3.1-pro`，`meta_for` 窗口 1048576/text+image，`list_models` 6 个，`probe_channel`
   返回 6 条（1 条 discovered）。`tests/test_zhanlu_discover.py` 45 PASS；反向对照：去掉
   `moma/` 命名空间过滤会多出 `qwen-x` 转红；全量 43 套测试通过（`test_model_health` 115）。
+
+
+### 3.16 accept 瞬时失败不得关监听 socket（win_loop.py，2026-12-29 新增）
+
+**现象**：中转服务一天内「无故自动重启」两次（21:48 / 22:49）。`tray.log` 两次都是
+`自愈重启：True`，不是人为重启；`pool.err.log` 两次重启前都有同一对错误：
+
+```
+[ERROR] asyncio: Accept failed on a socket
+socket: <asyncio.TransportSocket fd=1104, laddr=('0.0.0.0', 8090)>
+OSError: [WinError 64] 指定的网络名不再可用。
+```
+
+**根因**：CPython 3.14 的 `BaseProactorEventLoop._start_serving` 里，AcceptEx 抛
+**任何** OSError 就 `sock.close()` 把监听 socket 关掉并退出 accept 循环。
+Windows 上客户端连上后立刻 RST（常见于连接池探测/客户端超时断开）时 AcceptEx 完成
+可能报 `WinError 64 ERROR_NETNAME_DELETED`。结果：进程还活着、8090 端口监听已死，
+`/healthz` 全部超时 → 托盘连续探测端口不通且 healthz 失败 → `should_heal` 触发
+自愈重启。已在 `E:/Temp` 用「阻塞事件循环 2s + 并发 connect 后 SO_LINGER RST」
+稳定复现同一对报错（CPU 忙时 IOCP 完成包积压，RST 落在取消/完成竞态里）。
+
+**修复**：`app/win_loop.py` 的 `ResilientProactorEventLoop`（uvicorn `--loop`
+`win_loop:accept_retry_loop` 加载）：
+- 瞬时 accept 错误（winerror ∈ {64, 121, 232, 1236, 10054}）只打一条 warning +
+  指数退避（2ms 起，上限 50ms）后 `call_later` 重挂 `self._proactor.accept(sock)`，
+  **不关监听 socket**；连续失败每 20 次再打一条，避免 RST 风暴刷日志。
+- 非瞬时错误保持原行为（`call_exception_handler` + `sock.close()`）。
+- `accept_coro` 后台 task 会以 `Task exception was never retrieved` 再报一次同样的
+  异常，自定义 exception handler 把它降级成 debug。
+
+**必须带 `--loop win_loop:accept_retry_loop`**：`tray.py`、`start.bat`、DEVNOTES
+启动示例三处都已加。漏了这参数就退回 CPython 默认行为（下次客户端 RST 仍会打掉监听）。
+
+**验证**：`E:/Temp/repro_accept*.py` 三次对照：默认 loop 风暴后端口 connect_ex
+10035（端口占着但不 accept）、healthz 全超时；带 win_loop 后风暴中/风暴后 healthz
+均 200、connect_ex 0、日志只有 `accept 瞬时失败…后重挂监听`。
+`tests/test_win_loop.py` 17 PASS（含真实 proactor loop 的 RST 风暴重挂用例）。
