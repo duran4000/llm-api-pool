@@ -188,10 +188,13 @@ class BridgeService:
             return False, str(exc)
 
     def status_text(self):
-        if not self.port_listening(timeout=PROBE_TIMEOUT):
-            return "已停止"
+        # 判活以 healthz 为准：healthz 正常即服务可用，端口探测偶发 1.5s
+        # 假阴性（事件循环繁忙/accept 重挂窗口）不得把图标打成「已停止」。
         ok, _ = self.health()
-        return "运行中" if ok else "运行中（异常）"
+        if ok:
+            return "运行中"
+        return ("已停止" if not self.port_listening(timeout=PROBE_TIMEOUT)
+                else "运行中（异常）")
 
     def _launch_cmd(self):
         host, port = read_host_port()
@@ -801,11 +804,18 @@ class TrayApp:
                             last = None
                 else:
                     icon_miss = 0
-                if self.service.port_listening(timeout=PROBE_TIMEOUT):
+                # 判活以 healthz 为准，端口探测只作辅助：
+                # port_listening 是「连上就断」的 TCP 短连接，事件循环繁忙或
+                # accept 重挂退避窗口里可能 1.5s 内不完成，属于假阴性；
+                # 原先把端口探测当第一判据，导致图标频繁抖成「已停止」。
+                health_ok, _ = self.service.health()
+                port_ok = self.service.port_listening(timeout=PROBE_TIMEOUT)
+                if health_ok:
                     down_streak = 0
-                    ok, _ = self.service.health()
-                    state = "ok" if ok else "warn"
-                    text = "运行中" if ok else "运行中（异常）"
+                    state, text = "ok", "运行中"
+                elif port_ok:
+                    down_streak = 0
+                    state, text = "warn", "运行中（异常）"
                 else:
                     state, text = "down", "已停止"
                     # 服务意外退出自愈：连续端口不通才动作，避免刚启动尚未监听时误判。

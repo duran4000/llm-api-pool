@@ -51,6 +51,11 @@ def test_probe_timeout():
     check("启停内部轮询仍用 0.4s", "def port_listening(timeout=0.4)" in src)
     check("自愈前确认 healthz", "health_ok, _ = self.service.health()" in src)
     check("自愈前确认进程存活", "proc.poll() is None" in src)
+    # 2026-12-30：端口探测偶发假阴性不得把图标打成「已停止」，判活改以 healthz 为准
+    check("判活以 healthz 为准",
+          "ok, _ = self.health()\n        if ok:\n            return \"运行中\"" in src
+          and "health_ok, _ = self.service.health()\n                port_ok = "
+              "self.service.port_listening(timeout=PROBE_TIMEOUT)" in src)
 
 
 def test_icon_readd():

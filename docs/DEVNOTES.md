@@ -2455,6 +2455,12 @@ Windows 上客户端连上后立刻 RST（常见于连接池探测/客户端超�
 - `/healthz` 改为**纯内存轻量探针**：不再调 `pool.snapshot()` 遍历适配器做
   `list_models()`/`health()`，只按 `health_monitor.describe()` 的 `down` 集合算
   `channels`/`channels_ok`。托盘判活链路从此与任何适配器 I/O 彻底解耦。
+- 托盘 `status_text()` 与 `_refresh_loop` 改**以 healthz 为第一判据**：端口探测只作辅助。
+  `port_listening` 是「连上即断」的 TCP 短连接，本身就是 WinError 64 的来源之一，
+  事件循环繁忙或 accept 重挂退避窗口里 1.5s 内可能不完成；原先端口探测优先会让图标
+  频繁抖成「已停止」/「运行中（异常）」。healthz 正常一律「运行中」且清零
+  `down_streak`；healthz 失败但端口通则「运行中（异常）」；两者都不通才进入自愈观察。
+  `tests/test_tray_selfheal.py` 20 PASS（含新守卫「判活以 healthz 为准」）。
 
 **验证**：`tests/test_meta_async.py` 13 PASS（慢 HTTP 夹具下 `list_models()` /
 `supports_model()` 均在 0.1s 内返回，刷新期间 `_meta_lock` 不争用，后台完成后新模型可见，
