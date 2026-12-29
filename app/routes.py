@@ -26,6 +26,7 @@ from model_health import is_quota_exhausted
 import rc_trace
 import chain_fail_trace
 from zhanlu_kilo_progress import ZhanluKiloProgress
+import anthropic_compat as ac
 
 router = APIRouter()
 log = logging.getLogger("pool.routes")
@@ -532,12 +533,22 @@ def _diag_chain_fail(cid, attempt_model, kind, error, latency, will_switch,
 # ---------------------------------------------------------------- 鉴权
 
 
+def _auth_token(request: Request) -> str:
+    """从请求头取客户端 key：OpenAI 走 Authorization: Bearer，
+    Anthropic（Claude Code）走 x-api-key 或 Authorization: Bearer。"""
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth:
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return auth
+    return (request.headers.get("x-api-key") or "").strip()
+
+
 def _check_auth(request: Request):
     from app import API_KEYS, REQUIRE_KEY
     if not API_KEYS or not REQUIRE_KEY:
         return  # 未配置 keys 或显式关闭鉴权
-    auth = request.headers.get("authorization", "")
-    token = auth[7:] if auth.lower().startswith("bearer ") else auth
+    token = _auth_token(request)
     if token not in API_KEYS:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
@@ -1165,7 +1176,14 @@ def _virtual_model_entries(pool):
 def models(request: Request):
     # 模型列表不需要鉴权（客户端连接前要先用它发现模型）
     pool = request.app.state.pool
-    resp = JSONResponse({"object": "list", "data": aggregate_models(pool)})
+    data = aggregate_models(pool)
+    # Claude Code 也会拉 /v1/models（带 anthropic-version 头），它认 Anthropic 的
+    # {data:[{type,id,display_name,created_at}],has_more,first_id,last_id} 形态；
+    # 不带该头的既有 OpenAI 客户端仍拿到 {object:"list",data:[...]}。
+    if request.headers.get("anthropic-version"):
+        resp = JSONResponse(ac.models_list(data))
+        return _cors(resp)
+    resp = JSONResponse({"object": "list", "data": data})
     return _cors(resp)
 
 
@@ -1191,7 +1209,15 @@ async def chat_completions(request: Request):
         raise HTTPException(status_code=400, detail="Invalid JSON")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Body must be a JSON object")
+    return await _serve_chat(request, body)
 
+
+async def _serve_chat(request: Request, body: dict):
+    """对话主链路（OpenAI 入口与 Anthropic 兼容入口共用）。
+
+    body 是 OpenAI 形态的请求体；返回 OpenAI 形态的 Response
+    （JSONResponse 或 text/event-stream 的 StreamingResponse）。
+    """
     stream = bool(body.get("stream", False))
     client_ip = request.client.host if request.client else ""
     # 在请求刚进来时解析来源进程：此时客户端 socket 还在，晚一步可能已断开。
@@ -1608,12 +1634,222 @@ async def chat_completions(request: Request):
 # ---------------------------------------------------------------- 根
 
 
+# ---------------------------------------------------------------- Anthropic 兼容（Claude Code）
+
+
+def _anthropic_conf(request: Request) -> dict:
+    cfg = getattr(request.app.state, "config", None) or {}
+    conf = cfg.get("anthropic_compat") or {}
+    return conf if isinstance(conf, dict) else {}
+
+
+def _anthropic_disabled(request: Request):
+    """兼容层被显式关掉（enabled=false）时返回 403 响应，否则 None。"""
+    conf = _anthropic_conf(request)
+    if conf.get("enabled") is False:
+        return JSONResponse(status_code=403,
+                            content=ac.error_body(403,
+                                                  "anthropic_compat 已停用"
+                                                  "（管理页「基础设置 → Anthropic 兼容」开启）",
+                                                  "permission_error"))
+    return None
+
+
+def _pick_model(requested, conf, pool):
+    """Claude Code 传来的 model -> 本池可用的真实/虚拟模型名。
+
+    顺序：model_aliases 精确映射 → 本身就是本池可用的模型（虚拟池/资源池登记/
+    @通道 形式）→ 配置的 default_model → 原样透传（交给上游报错）。
+    """
+    req = str(requested or "").strip()
+    alias = (conf.get("model_aliases") or {})
+    if req and isinstance(alias, dict) and alias.get(req):
+        return str(alias[req]).strip()
+    if req:
+        if pool.virtual_router(req) is not None:
+            return req
+        base, cid = parse_model_ref(req)
+        if base:
+            if cid:
+                # "模型@通道"：目标通道存在且支持就放行，由主链路校验细节
+                target = pool.by_id(cid)
+                if target is not None and target.enabled and target.supports_model(base):
+                    return req
+            else:
+                providers = pool.pool_providers_for(base)
+                if providers is None:      # 资源池为空（兼容模式）
+                    return req
+                if providers:              # 资源池登记的可用模型
+                    return req
+    dflt = str(conf.get("default_model") or "").strip()
+    if dflt:
+        return dflt
+    # 没配别名也没配默认模型：Claude Code 发来的 claude-sonnet-4-5 之类在本池
+    # 必然不存在，落到内置 auto-router（若启用）最省事——开箱即用。
+    auto = getattr(pool, "auto_router", None)
+    if auto is not None and getattr(auto, "enabled", False) and getattr(auto, "id", ""):
+        return str(auto.id)
+    # 连 auto-router 都没开：挑资源池里第一个只有唯一可用供应商的模型兜底，
+    # 至少让 Claude Code 默认发来的模型名能跑通（多供应商裸名会 ambiguous_model）。
+    try:
+        for mid in (getattr(pool, "model_pool", {}) or {}):
+            provs = pool.pool_providers_for(mid)
+            if provs and len(provs) == 1:
+                return str(mid)
+    except Exception:  # noqa: BLE001
+        pass
+    return req
+
+
+async def _anthropic_wrap(resp, model, input_tokens=0):
+    """把 _serve_chat 返回的 OpenAI 形态 Response 包成 Anthropic 形态。"""
+    status = int(getattr(resp, "status_code", 200) or 200)
+    if isinstance(resp, StreamingResponse):
+        translator = ac.AnthropicStreamTranslator(
+            model, fallback_input_tokens=input_tokens)
+        inner = resp.body_iterator
+        inner_headers = dict(resp.headers or {})
+
+        async def gen():
+            for out in translator.start():
+                yield out
+            try:
+                # 不提前 break：让内层 _relay_stream_chunks 自然走到 finally，
+                # token / 最近请求统计才会落账（translator 收尾后 feed 自行忽略剩余帧）。
+                async for chunk in inner:
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8")
+                    for out in translator.feed(chunk):
+                        yield out
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 流中断：发 error 事件即止
+                for out in translator.error("api_error", "上游流中断：%r" % exc):
+                    yield out
+                return
+            finally:
+                closer = getattr(inner, "aclose", None)
+                if callable(closer):
+                    try:
+                        await closer()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if not translator._done:
+                for out in translator.finish():
+                    yield out
+
+        headers = {k: v for k, v in inner_headers.items()
+                   if k.lower() in ("x-bridge-source", "x-bridge-via",
+                                    "x-bridge-resolved-model",
+                                    "x-bridge-virtual-model",
+                                    "x-output-tps", "access-control-allow-origin")}
+        headers["Cache-Control"] = "no-cache"
+        headers["X-Accel-Buffering"] = "no"
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers=headers)
+
+    # 非流式：JSONResponse（成功或错误）
+    raw = getattr(resp, "body", b"") or b""
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        data = {}
+    headers = {k: v for k, v in (resp.headers or {}).items()
+               if k.lower() in ("x-bridge-source", "x-bridge-via",
+                                "x-bridge-resolved-model",
+                                "x-bridge-virtual-model",
+                                "x-output-tps", "access-control-allow-origin")}
+    headers["access-control-allow-origin"] = "*"
+    if status >= 400 or ("error" in data and "choices" not in data):
+        err = data.get("error") if isinstance(data.get("error"), dict) else {}
+        msg = err.get("message") or (str(data)[:300] if data else "上游失败")
+        attempted = err.get("attempted")
+        if isinstance(attempted, list) and attempted:
+            msg = "%s（已尝试：%s）" % (msg, ", ".join(str(x) for x in attempted))
+        return JSONResponse(status_code=status,
+                            content=ac.error_body(status, msg),
+                            headers=headers)
+    msg = ac.openai_to_anthropic(data, model=model)
+    return JSONResponse(content=msg, headers=headers)
+
+
+def _anthropic_auth(request: Request):
+    """Anthropic 入口鉴权：失败返回 Anthropic error 响应，成功返回 None。"""
+    try:
+        _check_auth(request)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            return JSONResponse(status_code=401,
+                                content=ac.error_body(401, str(exc.detail)))
+        raise
+    return None
+
+
+@router.post("/v1/messages")
+async def anthropic_messages(request: Request):
+    """Anthropic Messages API 兼容入口（Claude Code 用）。
+
+    把 Anthropic 请求翻译成 OpenAI 请求后交给 _serve_chat 走同一套
+    选路/熔断/资源池/虚拟模型/token 统计，再把响应（含 SSE）翻回 Anthropic 形态。
+    """
+    denied = _anthropic_auth(request)
+    if denied is not None:
+        return _cors(denied)
+    off = _anthropic_disabled(request)
+    if off is not None:
+        return _cors(off)
+    try:
+        abody = await request.json()
+    except Exception:
+        return _cors(JSONResponse(status_code=400,
+                                  content=ac.error_body(400, "Invalid JSON")))
+    if not isinstance(abody, dict):
+        return _cors(JSONResponse(status_code=400,
+                                  content=ac.error_body(400, "Body must be a JSON object")))
+    pool = request.app.state.pool
+    conf = _anthropic_conf(request)
+    model = _pick_model(abody.get("model"), conf, pool)
+    try:
+        oa_body = ac.to_openai_request(abody, model=model)
+    except ValueError as exc:
+        return _cors(JSONResponse(status_code=400,
+                                  content=ac.error_body(400, str(exc), "invalid_request_error")))
+    input_tokens = ac.estimate_input_tokens(abody)
+    # 响应里的 model 字段按 Anthropic 习惯回显请求原名（真实落点看
+    # X-Bridge-Resolved-Model 响应头）；翻译成 OpenAI 时用的是解析后的 model。
+    resp_model = str(abody.get("model") or model or oa_body.get("model") or "")
+    resp = await _serve_chat(request, oa_body)
+    wrapped = await _anthropic_wrap(resp, model=resp_model,
+                                    input_tokens=input_tokens)
+    return _cors(wrapped)
+
+
+@router.post("/v1/messages/count_tokens")
+async def anthropic_count_tokens(request: Request):
+    """Claude Code 统计上下文 token 数用（本地粗估，不调上游、不花钱）。"""
+    denied = _anthropic_auth(request)
+    if denied is not None:
+        return _cors(denied)
+    off = _anthropic_disabled(request)
+    if off is not None:
+        return _cors(off)
+    try:
+        abody = await request.json()
+    except Exception:
+        return _cors(JSONResponse(status_code=400,
+                                  content=ac.error_body(400, "Invalid JSON")))
+    if not isinstance(abody, dict):
+        abody = {}
+    return _cors(JSONResponse(content={"input_tokens": ac.estimate_input_tokens(abody)}))
+
+
 @router.get("/")
 def root(request: Request):
     pool = request.app.state.pool
     return {
         "service": "LLM API Pool",
-        "endpoints": ["/v1/chat/completions", "/v1/models", "/v1/status", "/healthz", "/admin"],
+        "endpoints": ["/v1/chat/completions", "/v1/messages", "/v1/models",
+                      "/v1/status", "/healthz", "/admin"],
         "models": [m["id"] for m in aggregate_models(pool)],
-        "hint": "Base URL 填 http://<host>:<port>/v1",
+        "hint": "Base URL 填 http://<host>:<port>/v1（Claude Code 用 /v1/messages）",
     }

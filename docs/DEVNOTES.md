@@ -39,7 +39,8 @@ llm-api-pool/
     client_origin.py  # 来源进程识别：回环请求端口->PID->进程名（psutil，带缓存）
     pool.py           # ChannelPool：优先级+熔断+降级+亲和；_Breaker 熔断器
     factory.py        # 按 config.channels 构建 Adapter 实例
-    routes.py         # OpenAI 兼容路由（/v1/*，/healthz）
+    routes.py         # OpenAI 兼容路由（/v1/*，/healthz）+ Anthropic /v1/messages 兼容入口
+    anthropic_compat.py  # Anthropic <-> OpenAI 协议翻译（请求/响应/SSE），不碰选路
     admin_routes.py   # 管理端点（仅本机，/admin*）
     config_editor.py  # 配置校验/密钥合并/原子写/脱敏
     quiet_gate.py     # 安静时段判据（跨天/多区间/坏配置按未启用）
@@ -1642,6 +1643,80 @@ C1 配置默认值/0 保留/99→5/-1 报错。全套 42 个测试脚本通过�
 
 ---
 
+### 3.15 Anthropic Messages 兼容层 / Claude Code（2026-12-29 新增）
+
+**背景**：中转对外只有 OpenAI 格式（`/v1/chat/completions`），Claude Code 只会说 Anthropic
+Messages 协议（`POST /v1/messages`、`x-api-key` 头、`event: message_start` 等 SSE 事件），
+于是完全接不上。目标：不改通道/选路，只在协议层加一层翻译。
+
+**结构**（`app/anthropic_compat.py` 纯翻译 + `app/routes.py` 入口）：
+
+- `routes._serve_chat(request, body)`：把原 `chat_completions` 的主体抽出来，body 是 OpenAI
+  形态请求体、返回 OpenAI 形态 Response。`/v1/chat/completions` 仍是薄入口调它；
+  `/v1/messages` 把 Anthropic 请求翻译成 OpenAI 请求后同样调它，因此**选路/熔断/资源池
+  白名单/虚拟 auto-router/会话亲和/token 账本/管理页请求历史全部原样复用**。
+- `anthropic_compat.to_openai_request(abody, model=None)`：system（字符串或块）→ system
+  message；messages 里的 text/image(base64→data URI 或 url)/tool_use→tool_calls/
+  tool_result→role=tool（同条 user 的 tool_result 与文本拆成 tool + user 两条，符合
+  OpenAI 要求）；thinking/cache_control/metadata 等 Anthropic 专有字段丢弃；tools→OpenAI
+  function（`input_schema` 直传 `parameters`，跳过 web_search 等 Anthropic 服务端工具）；
+  tool_choice auto/any/none/tool→auto/required/none/{function}；stop_sequences→stop；
+  max_tokens/temperature/top_p/stream 透传。
+- 响应非流式：`openai_to_anthropic()` → `{id:"msg_...", type:"message", role:"assistant",
+  model, content:[text|tool_use...], stop_reason, stop_sequence:null, usage:{input_tokens,
+  output_tokens}}`；finish_reason 映射 stop→end_turn / length→max_tokens / tool_calls→tool_use
+  （有 tool_use 时 stop 也判 tool_use）。
+- 响应流式：`AnthropicStreamTranslator` 逐块吃 OpenAI SSE（**支持半帧**，按换行缓冲），产出
+  Anthropic 事件序列：message_start → content_block_start/delta(TextDelta | InputJsonDelta)/
+  stop → message_delta(stop_reason+usage) → message_stop；`: ping` 注释帧 → `ping` 事件；
+  OpenAI 流里 `{"error":...}` 帧 → Anthropic `error` 事件；工具调用按 OpenAI `tool_calls[].index`
+  聚合，首帧带 name/id 才开 content_block_start，先到的 arguments 片段攒到开块后补发。
+- `routes._anthropic_wrap(resp, model, input_tokens)`：把 `_serve_chat` 返回的
+  JSONResponse/StreamingResponse 包成 Anthropic 形态；错误（>=400 或 body 含 error）转
+  `{type:"error",error:{type,message}}`（400→invalid_request_error、401→authentication_error、
+  403→permission_error、404→not_found_error、429→rate_limit_error、503/529→overloaded_error、
+  其余 5xx→api_error），并在 message 里附「已尝试：...」。
+- 流式包装 **不提前 break**：内层 `_relay_stream_chunks` 必须自然走完 finally，token/最近
+  请求统计才落账；translator 收尾后 feed 自行忽略剩余帧。
+- `GET /v1/models`：带 `anthropic-version` 头时返回 Anthropic 形态
+  `{data:[{type:"model",id,display_name,created_at}],has_more,first_id,last_id}`；
+  不带该头仍是 OpenAI `{object:"list",data:[...]}`（既有客户端不变）。
+- `POST /v1/messages/count_tokens`：本地粗估 `estimate_input_tokens`（不调上游、不花钱）。
+- 鉴权：`_auth_token()` 先看 `Authorization: Bearer`，没有再取 `x-api-key`——Claude Code 用
+  `ANTHROPIC_API_KEY` 时走后者；`/v1/chat/completions` 旧路径语义不变。
+
+**模型解析**（`routes._pick_model`）：Claude Code 发来的 `claude-sonnet-4-5` 等在本池不存在。
+顺序：① 配置 `anthropic_compat.model_aliases` 精确映射 → ② 请求名本身就是本池可用模型
+（虚拟池 id / 资源池登记且可用 / `模型@通道` 且目标通道支持则原样放行）→ ③ `default_model`
+→ ④ 空时：若 `auto_router.enabled` 就落到 `auto-router`，否则资源池第一个「唯一可用供应商」
+的模型。响应里的 model 回显**请求原名**，实际落点看 `X-Bridge-Resolved-Model` 头。
+
+**配置**（`config_editor._validate_anthropic_compat`）：顶层 `anthropic_compat`
+`{enabled, default_model, model_aliases{}}`；缺字段保留旧值（同 reasoning_repair 口径，避免
+页面保存丢映射）；`model_aliases` 值必须是字符串、空 key/空 value 丢弃；非对象报错。管理页
+「基础设置」新增「Anthropic 兼容（Claude Code）」卡片（默认模型 / 启用开关 / 每行一条
+`Claude 名 = 本池名` 的映射 textarea），`config.example.json` 默认 `default_model="auto-router"`
++ 3 个 claude-sonnet/opus/haiku-4-5 别名。`enabled=false` 时 `/v1/messages` 与 count_tokens 返回
+403 permission_error（OpenAI 入口不受影响）。
+
+**Claude Code 接法**：`ANTHROPIC_BASE_URL=http://127.0.0.1:8090`（**不带 /v1**；Claude Code
+自己会拼 `/v1/messages`），`ANTHROPIC_API_KEY` 填 config.keys 任意一个。模型名不用改（走
+别名/默认模型），想固定某个就 `ANTHROPIC_MODEL=auto-router` 或在映射里改。
+
+**测试**（`tests/test_anthropic_compat.py`，100 PASS）：A1 请求映射（system/text/image/
+tool_use/tool_result/tools/tool_choice/stop）、A2 非流式响应映射、A3 流式翻译（含半帧逐字节、
+工具 partial_json、`: ping`、error 帧）、A4 /v1/messages 端到端（非流式+流式+工具+别名+回退）、
+A5 x-api-key/Bearer 鉴权与错误映射、A6 count_tokens、A7 虚拟 auto-router 与统计、
+A8 配置校验、A9 OpenAI 入口未被破坏、A10 停用门禁与 Anthropic 模型列表。
+实网只读核验（未重启服务）：`/v1/messages` 非流式 1.2s 返回 `type=message`、`stop_reason=
+end_turn`、usage 35/28；流式事件序列完整、文本「你好」、最近请求记到 zhanlu 16/21；
+工具调用返回 `tool_use` 块 `{name:get_weather,input:{city:北京}}`、`stop_reason=tool_use`。
+
+**坑**：`admin.html` 是纯 CRLF，改它必须 `rb` 读并按 CRLF 写回（`test_auto_pools` 有守卫）；
+写入前把 `
+` 归一成 `
+` 再替换，别在带 CR 的字符串里做多行匹配。
+
 ## 4. 配置体系（config_editor.py）
 
 配置路径由 `app/config_paths.py` 统一解析，托盘（`tray.py`）和服务（`app/app.py`）共用：
@@ -2087,10 +2162,12 @@ C:\Python314\python.exe tests\test_quiet_gate.py     # 18 PASS（跨天/多区�
 C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/token用量核验/缓存/force/web跳过/URL回退/只收URL标记/失败不误判）
 C:\Python314\python.exe tests\test_route_retry_rotation.py # 65 PASS（上游不可用同通道重试/跨通道轮换回退/4xx直达/熔断计数/虚拟与@cid/流式慢路径保活/中途断流/错误文本解析/配置默认值）
 C:\Python314\python.exe tests\test_zhanlu_discover.py # 45 PASS（直连元数据发现 moma/* / 配置表优先 / chat 映射 / 失败降级 / Kilo 只读缓存不懒启动 / 探测并入与 source 口径 / 调用点接线）
+C:\Python314\python.exe tests\test_anthropic_compat.py # 100 PASS（Anthropic Messages 兼容层：请求/响应/SSE 映射 + /v1/messages 端到端 + 鉴权/停用门禁/统计口径）
 ```
 
-> 完整清单：`tests/` 现有 **43** 个 `test_*.py`，2026-12-24 全量逐一运行通过；
-> 新增回归见 `test_zhanlu_discover.py`（3.15 zhanlu 动态模型发现）。
+> 完整清单：`tests/` 现有 **45** 个 `test_*.py`，2026-12-29 全量逐一运行通过；
+> 新增回归见 `test_zhanlu_discover.py`（zhanlu 动态模型发现，见文末 2026-12-24 修订）与
+> `test_anthropic_compat.py`（3.15 Anthropic 兼容层）。
 
 > 必须用 `C:\Python314\python.exe`（带 fastapi 等依赖）。
 

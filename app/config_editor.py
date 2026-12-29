@@ -641,6 +641,35 @@ def _validate_model_health(raw, errors):
     }
 
 
+def _validate_anthropic_compat(raw, errors):
+    """Anthropic 兼容层配置（给 Claude Code 用）。
+
+    enabled 仅作展示/开关提示，`/v1/messages` 入口始终存在；default_model /
+    model_aliases 决定 Claude Code 传来的模型名（claude-sonnet-4-5 等）落到
+    本池哪个真实/虚拟模型。缺字段时保留旧值（同 reasoning_repair 口径）。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        errors.append("anthropic_compat 必须是对象")
+        return None
+    out = {}
+    out["enabled"] = _coerce_bool(raw.get("enabled", True))
+    out["default_model"] = str(raw.get("default_model") or "").strip()
+    aliases = raw.get("model_aliases")
+    clean = {}
+    if isinstance(aliases, dict):
+        for k, v in aliases.items():
+            k = str(k or "").strip()
+            v = str(v or "").strip()
+            if k and v:
+                clean[k] = v
+    elif aliases is not None:
+        errors.append("anthropic_compat.model_aliases 必须是对象")
+    out["model_aliases"] = clean
+    return out
+
+
 def _validate_quiet_hours(raw, errors):
     """安静时段：坏区间拒绝保存，避免「设了却没生效」的错觉。"""
     cfg = normalize_quiet(raw if raw is not None else dict(QUIET_DEFAULT))
@@ -800,6 +829,16 @@ def validate_config(raw, old_cfg=None) -> tuple:
 
     # 动态排序：只影响运行时顺序，不改写 model_pool 的手工底座
     out["dynamic_sort"] = normalize_dynamic_sort(raw.get("dynamic_sort"))
+
+    # Anthropic 兼容层（Claude Code）：缺字段保留旧值，不让页面保存悄悄清掉映射。
+    ac_raw = raw.get("anthropic_compat")
+    if ac_raw is not None:
+        ac_cfg = _validate_anthropic_compat(ac_raw, errors)
+    elif old_cfg is not None and isinstance(old_cfg.get("anthropic_compat"), dict):
+        ac_cfg = _validate_anthropic_compat(old_cfg.get("anthropic_compat"), errors)
+    else:
+        ac_cfg = _validate_anthropic_compat({}, errors)
+    out["anthropic_compat"] = ac_cfg
 
     # reasoning_content 回传补齐：热重载即时生效。
     # 关键：字段缺失时保留旧值，不能默认 False —— 管理页任何一次保存（比如改资源池模型）

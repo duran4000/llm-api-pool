@@ -85,10 +85,11 @@
   .field.switch .hint { flex:0 0 100%; margin-top:2px; }
   .fields-2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:0 16px; }
   .fields-3 { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:0 16px; }
-  input[type=text], input[type=password], input[type=number], select {
+  input[type=text], input[type=password], input[type=number], select, textarea {
     width:100%; padding:8px 12px; border:1px solid var(--border); border-radius:7px;
     font-size:13px; font-family:inherit; background:#fff; }
-  input:focus, select:focus { outline:none; border-color:var(--primary); }
+  input:focus, select:focus, textarea:focus { outline:none; border-color:var(--primary); }
+  textarea { resize:vertical; min-height:72px; font-family:"Cascadia Code",Consolas,monospace; }
   button { padding:8px 16px; border:none; border-radius:7px; cursor:pointer;
            font-size:13px; font-weight:500; font-family:inherit; }
   .btn-primary { background:var(--primary); color:#fff; }
@@ -588,6 +589,37 @@
             <option value="true">启用（推荐）</option>
           </select>
         </div>
+      </div>
+    </div>
+
+    <div class="card tone tone-violet" id="card-anthropic">
+      <div class="section-title">Anthropic 兼容（Claude Code）</div>
+      <p class="hint" style="margin-bottom:12px">
+        Claude Code 只会说 Anthropic Messages 协议（<span class="mono">/v1/messages</span>）。
+        本服务已提供兼容入口，请求会被翻译成 OpenAI 格式走同一套通道池/资源池/虚拟模型/统计。
+        在 Claude Code 里把 <span class="mono">ANTHROPIC_BASE_URL</span> 指到本服务根地址
+        （如 <span class="mono">http://127.0.0.1:8090</span>，<b>不要带 /v1</b>）、
+        <span class="mono">ANTHROPIC_API_KEY</span> 填上面任意一个 API Key 即可。
+        Claude Code 默认发的模型名（claude-sonnet-4-5 等）按下面映射落到本池模型。
+      </p>
+      <div class="fields-3">
+        <div class="field">
+          <label>默认模型（未命中映射时使用）</label>
+          <input type="text" id="cfg-anthropic-default" placeholder="auto-router">
+          <div class="hint">留空时：有启用 auto-router 就用它，否则用资源池第一个唯一供应商模型</div>
+        </div>
+        <div class="field">
+          <label>启用兼容层</label>
+          <select id="cfg-anthropic-enabled">
+            <option value="true">启用</option>
+            <option value="false">停用（入口仍存在，仅作提示）</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>模型映射（每行一条：Claude 模型名 = 本池模型名）</label>
+        <textarea id="cfg-anthropic-aliases" placeholder="claude-sonnet-4-5 = auto-router&#10;claude-opus-4-5 = auto-router"></textarea>
+        <div class="hint">右边可填本池任意资源池模型、虚拟池（auto-router / 自定义池）或 模型@供应商</div>
       </div>
     </div>
 
@@ -1873,6 +1905,8 @@ function applyCardTones() {
   setCardTone("card-quiet", live.quietInvalid ? "err"
     : (live.quietActive ? "info" : (quiet.enabled ? "ok" : "muted")));
   setCardTone("card-rr", rr.enabled ? "ok" : "muted");
+  setCardTone("card-anthropic", Object.assign({ enabled: true },
+    c.anthropic_compat || {}).enabled === false ? "muted" : "violet");
   setCardTone("card-save", "info");
   setCardTone("card-addr", "info");
   setCardTone("card-probe", "info");
@@ -2142,6 +2176,12 @@ async function loadConfig() {
     $("cfg-quiet-enabled").value = String(!!quiet.enabled);
     $("cfg-quiet-ranges").value = (quiet.ranges || []).join(", ");
     $("cfg-rr-enabled").value = String(!!(configData.reasoning_repair || {}).enabled);
+    const an = Object.assign({ enabled: true, default_model: "", model_aliases: {} },
+      configData.anthropic_compat || {});
+    $("cfg-anthropic-enabled").value = String(an.enabled !== false);
+    $("cfg-anthropic-default").value = an.default_model || "";
+    $("cfg-anthropic-aliases").value = Object.entries(an.model_aliases || {})
+      .map(([k, v]) => k + " = " + v).join("\n");
 
     $("cfg-msg-box").innerHTML = "";
     $("cfg-save-msg").textContent = "";
@@ -3042,6 +3082,20 @@ function buildConfigPayload() {
     },
     reasoning_repair: {
       enabled: $("cfg-rr-enabled").value === "true",
+    },
+    anthropic_compat: {
+      enabled: $("cfg-anthropic-enabled").value === "true",
+      default_model: $("cfg-anthropic-default").value.trim(),
+      model_aliases: (() => {
+        const out = {};
+        for (const line of $("cfg-anthropic-aliases").value.split(/\r?\n/)) {
+          const i = line.indexOf("=");
+          if (i <= 0) continue;
+          const k = line.slice(0, i).trim(), v = line.slice(i + 1).trim();
+          if (k && v) out[k] = v;
+        }
+        return out;
+      })(),
     },
   };
 }

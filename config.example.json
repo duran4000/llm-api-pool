@@ -214,5 +214,14 @@
   },
   "reasoning_repair": {
     "enabled": false
+  },
+  "anthropic_compat": {
+    "enabled": true,
+    "default_model": "auto-router",
+    "model_aliases": {
+      "claude-sonnet-4-5": "auto-router",
+      "claude-opus-4-5": "auto-router",
+      "claude-haiku-4-5": "auto-router"
+    }
   }
 }

@@ -53,6 +53,33 @@ python app.py      # 前台启动
 | API Key | config.json 里的任意一个 `keys` |
 | Model | `auto-router`（虚拟自动）/`deepseek-chat@web` 等资源池模型/mobilework 的 `auto` 等 |
 
+### Claude Code（Anthropic Messages 协议）
+
+中转也提供 `/v1/messages` 兼容入口：把 Anthropic 请求翻译成 OpenAI 格式后走**同一套**
+通道池/资源池/虚拟模型（auto-router）/熔断/统计，所以资源池里的模型、额度、请求历史都在管理页可见。
+
+```bash
+# Windows PowerShell / cmd
+set ANTHROPIC_BASE_URL=http://127.0.0.1:8090
+set ANTHROPIC_API_KEY=<config.json 里的任意一个 keys>
+claude
+```
+
+```bash
+# macOS / Linux
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8090
+export ANTHROPIC_API_KEY=<config.json 里的任意一个 keys>
+claude
+```
+
+注意：
+- `ANTHROPIC_BASE_URL` 填**根地址**，不要带 `/v1`（Claude Code 自己拼 `/v1/messages`）。
+- 模型名不用改：`claude-sonnet-4-5` 这类名字会按管理页「基础设置 → Anthropic 兼容」里的
+  映射落到本池模型；没配映射时默认落到 `auto-router`（资源池第一个可用模型）。
+  想固定某个模型可以 `set ANTHROPIC_MODEL=auto-router`（或资源池模型名）。
+- 支持 `stream: true`（Claude Code 固定用）、`tools` / `tool_use` / `tool_result` 多轮工具调用、
+  图片输入、`count_tokens`（本地粗估）。响应头 `X-Bridge-Resolved-Model` 会标明实际落点。
+
 **auto 模式**（默认）：请求里的 model 会被路由到「支持该模型的通道里优先级最高的可用通道」；
 连续失败达 `fail_threshold` 次自动熔断，冷却期过后自动恢复并参与路由。
 
@@ -227,7 +254,9 @@ web 通道有风控，跳过探测只标文本；视频暂无可靠最小样本�
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/v1/chat/completions` | 对话补全（支持 stream / tools / 图片） |
-| GET | `/v1/models` | 模型列表（资源池非空时只列池内启用的模型） |
+| POST | `/v1/messages` | Anthropic Messages 兼容入口（Claude Code；同链路走通道池） |
+| POST | `/v1/messages/count_tokens` | Claude Code 统计 token（本地粗估，不调上游） |
+| GET | `/v1/models` | 模型列表（资源池非空时只列池内启用的模型；带 `anthropic-version` 头返回 Anthropic 形态） |
 | GET | `/v1/status` | 通道/熔断/统计（需鉴权） |
 | GET | `/healthz` | 健康检查（免鉴权） |
 | GET | `/admin` | 管理面板（白名单网段 + 登录） |
