@@ -81,11 +81,48 @@ class ZhanluAdapter(Adapter):
 
     # ---------------------------------------------------------------- 模型
 
+    def discovered_models(self, fetch=True):
+        """官方元数据里的模型 {短名: modelID}（含配置表之外的新模型）。
+
+        网关 /gateway/v1/model/info 新上线模型（如 moma/kimi-k3.1-pro）时，
+        不改代码也能在这里发现。排除智能路由 moma/auto（无独立模型名）。
+        fetch=False 只读已缓存元数据（不触网）；元数据不可用时返回 {}。
+        """
+        meta = (self.provider_meta() if fetch else self._meta) or {}
+        out = {}
+        for mid in meta:
+            if not isinstance(mid, str) or not mid.strip():
+                continue
+            key = mid.strip()
+            # 只认 moma/ 命名空间：网关元数据可能混有其它供应商/内部前缀，
+            # 不是本通道 zhanlu provider 能直连的模型。
+            if not key.startswith("moma/"):
+                continue
+            short = key.split("/", 1)[1]
+            if not short or short == "auto":
+                continue
+            out[short] = key
+        return out
+
+    def full_model_table(self, fetch=True):
+        """配置 model_table ∪ 官方元数据发现的新模型（配置表优先，顺序稳定）。"""
+        out = dict(self.model_table)
+        for short, mid in (self.discovered_models(fetch=fetch) or {}).items():
+            out.setdefault(short, mid)
+        return out
+
     def _resolve(self, client_model):
         key = (client_model or "").strip()
+        # 静态表内的模型零成本直接命中，不为它们多拉一次元数据。
         if key in self.model_table:
             return key, self.model_table[key]
         for short, mid in self.model_table.items():
+            if mid == key or mid.endswith("/" + key):
+                return short, mid
+        table = self.full_model_table(fetch=True)
+        if key in table:
+            return key, table[key]
+        for short, mid in table.items():
             if mid == key or mid.endswith("/" + key):
                 return short, mid
         return None, None
@@ -174,11 +211,13 @@ class ZhanluAdapter(Adapter):
     def list_models(self):
         now = 1795659844
         meta = self.provider_meta()
+        table = self.full_model_table()
         return [
             {"id": short, "object": "model", "created": now,
-             "owned_by": "zhanlu", "description": "Zhanlu 直连（" + mid + "）",
+             "owned_by": "zhanlu",
+             "description": "Zhanlu 直连（" + mid + "）",
              "context_length": (meta.get(mid) or {}).get("context") or _CONTEXT_DEFAULT}
-            for short, mid in self.model_table.items()
+            for short, mid in table.items()
         ]
 
     def health(self):
@@ -226,7 +265,8 @@ class ZhanluAdapter(Adapter):
             raise UpstreamError(
                 UPSTREAM_REJECTED,
                 "未知模型 %r；可用模型：%s"
-                % (client_model, ", ".join(self.model_table)), status=400)
+                % (client_model, ", ".join(self.full_model_table(fetch=False))),
+                status=400)
 
         payload = dict(body)
         payload["model"] = model_id   # 对外短名 → 上游 modelID

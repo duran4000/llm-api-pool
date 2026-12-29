@@ -475,6 +475,60 @@ def test_virtual_context_window_per_pool():
           "context_length" not in by3["no-ctx"], by3["no-ctx"])
 
 
+def test_candidate_disabled_flag():
+    print("== P13 虚拟池候选取消勾选（enabled=false）不参与选路且能落盘 ==")
+    # 复现 2026-12-24：inner-only 池里取消勾选 glm-5.3-flash → 保存全部配置无效。
+    # 根因：前端 poolCandidatesToConfig 只透传 POOL_META_KEYS，把 enabled 丢了；
+    # 后端 _validate_virtual_pool 也不认候选 enabled；_normalize_candidates 没保留它。
+    ap = [{"enabled": True, "id": "inner-only", "strategy": "priority",
+           "candidates": [
+               {"model": "m1", "providers": ["a"]},
+               {"model": "m2", "providers": ["b"], "enabled": False},
+           ]}]
+    cfg, errs, warns = pool_cfg(auto_pools=ap)
+    cands = cfg["auto_pools"][0]["candidates"]
+    check("校验保留候选 enabled=false",
+          not errs and cands[1].get("enabled") is False, (errs, cands))
+    check("未写的候选默认视为启用（不强行补 false）",
+          cands[0].get("enabled", True) is True, cands[0])
+
+    ar = {"enabled": False, "id": "auto-router", "strategy": "priority",
+          "candidates": []}
+    p = mk_pool(ar, cfg["auto_pools"])
+    r = p.virtual_router("inner-only")
+    check("归一化后候选保留 enabled=false",
+          r.candidates[1].get("enabled") is False
+          and r.candidates[1]["model"] == "m2", r.candidates)
+    d = r.build_chain("c1")
+    check("被勾掉的候选不参与选路", d["chain_models"] == ["m1"], d.get("chain_models"))
+    ap2 = [{"enabled": True, "id": "win", "strategy": "priority",
+            "candidates": [
+                {"model": "m1", "providers": ["a"], "context_length": 1048576},
+                {"model": "m2", "providers": ["b"], "context_length": 131072,
+                 "enabled": False},
+            ]}]
+    p2 = mk_pool(ar, ap2)
+    by = {m["id"]: m for m in aggregate_models(p2)}
+    check("被勾掉的候选不参与对外窗口取最小",
+          by["win"].get("context_length") == 1048576, by["win"])
+    desc = p2.virtual_router("win").describe()
+    check("describe 保留候选 enabled 状态",
+          desc["candidates"][1]["model"] == "m2"
+          and desc["candidates"][1].get("enabled") is False, desc["candidates"])
+    check("candidate_count 不算被勾掉的候选", desc["candidate_count"] == 1, desc)
+    # 前端两处候选映射必须透传 enabled（本次 bug 的根因就在 poolCandidatesToConfig 丢字段）
+    html = open(os.path.join(os.path.dirname(__file__), "..", "app", "ui", "admin.html"),
+                encoding="utf-8").read()
+    check("前端保存候选带上 enabled",
+          "if (c.enabled !== undefined) e.enabled = c.enabled !== false;" in html
+          and html.count("if (c.enabled !== undefined) e.enabled = c.enabled !== false;") == 2, "")
+    # 后端总览 pool_views 的虚拟池行要按候选 enabled 上报（停用行标灰）
+    import admin_routes as _ar
+    src = open(_ar.__file__, encoding="utf-8").read()
+    check("总览虚拟池行按候选 enabled 上报",
+          'meta.get("enabled", True) is not False' in src, "")
+
+
 def test_snapshot():
     print("== P8 状态快照含所有池 ==")
     ar = {"enabled": True, "id": "auto-router", "strategy": "priority",
@@ -589,6 +643,7 @@ def main():
     test_per_pool_preferred_models()
     test_candidate_capabilities_used_for_modality()
     test_virtual_context_window_per_pool()
+    test_candidate_disabled_flag()
     test_snapshot()
     test_admin_ui_unified()
     print("\n=== %d passed, %d failed ===" % (PASS, FAIL))

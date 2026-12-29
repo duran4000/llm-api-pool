@@ -513,6 +513,9 @@ def _validate_virtual_pool(raw, label, channel_ids, pool_ids, reserved_ids,
                 provs.append(cid)
                 seen_p.add(cid)
             cand = {"model": model, "providers": provs}
+            # 候选勾选框：false = 留在池里但不参与选路（管理页保存时传布尔）。
+            if "enabled" in item:
+                cand["enabled"] = _coerce_bool(item.get("enabled", True), True)
             cand.update(_clean_virtual_meta(
                 item, "虚拟池 %s 候选项 %r" % (label, model), warnings))
             candidates.append(cand)

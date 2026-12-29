@@ -2086,10 +2086,11 @@ C:\Python314\python.exe tests\test_model_health.py    # 115 PASS（清单核对/
 C:\Python314\python.exe tests\test_quiet_gate.py     # 18 PASS（跨天/多区间/边界/坏配置按未启用/describe）
 C:\Python314\python.exe tests\test_capability_probe.py # 28 PASS（极小请求/token用量核验/缓存/force/web跳过/URL回退/只收URL标记/失败不误判）
 C:\Python314\python.exe tests\test_route_retry_rotation.py # 65 PASS（上游不可用同通道重试/跨通道轮换回退/4xx直达/熔断计数/虚拟与@cid/流式慢路径保活/中途断流/错误文本解析/配置默认值）
+C:\Python314\python.exe tests\test_zhanlu_discover.py # 45 PASS（直连元数据发现 moma/* / 配置表优先 / chat 映射 / 失败降级 / Kilo 只读缓存不懒启动 / 探测并入与 source 口径 / 调用点接线）
 ```
 
-> 完整清单：`tests/` 现有 **42** 个 `test_*.py`，2026-12-17 全量逐一运行通过；
-> 新增回归见 `test_route_retry_rotation.py`（3.14）。
+> 完整清单：`tests/` 现有 **43** 个 `test_*.py`，2026-12-24 全量逐一运行通过；
+> 新增回归见 `test_zhanlu_discover.py`（3.15 zhanlu 动态模型发现）。
 
 > 必须用 `C:\Python314\python.exe`（带 fastapi 等依赖）。
 
@@ -2258,3 +2259,51 @@ C:\Python314\python.exe tests\test_route_retry_rotation.py # 65 PASS（上游不
   `vpool-settings` 启用绿 / 停用灰。运行时状态由 `loadOverview()` 存 `window.moduleLive`
   （hcRunning / mhRunning / quietActive / quietInvalid），`applyCardTones()` 在 loadOverview 与 loadConfig 后统一刷。
   改完 `admin.html` 仍纯 CRLF、`node --check` 通过、实网 GET /admin 已含新 id/类；全套 43 套测试回归通过。
+
+- 2026-12-23（续三）：请求历史表格单元格垂直居中（`#recent-body td { vertical-align:middle; }`）；
+  原先继承全局 `th, td { vertical-align:top; }`，多行单元格（模型两行、跳过原因多行）会把
+  同一行的单行文本顶到上沿。纯 `admin.html` 改动，刷新即生效。
+
+- 2026-12-24：**虚拟池里取消勾选模型保存无效**（inner-only 取消勾选 glm-5.3-flash）。
+  根因是三处都没接 `enabled`：① 前端 `poolCandidatesToConfig()` 只透传 `POOL_META_KEYS`，
+  把候选的 `enabled` 丢在保存前；② 后端 `_validate_virtual_pool()` 不认候选 `enabled`（也未写入配置）；
+  ③ `AutoRouter._normalize_candidates()` 没保留它、`_candidate_specs()` 也不按它过滤。
+  修法：候选 `enabled` 全链路透传（前端两处映射、配置校验、归一化），`_candidate_specs()` 跳过
+  `enabled=false` 的候选 → 选路/对外窗口最小/健康检测/`candidate_count` 都不再算它；
+  `describe()` 输出保留候选 `enabled`；总览 `pool_views` 虚拟池行按候选 `enabled` 上报（停用行标灰）。
+  `tests/test_auto_pools.py` 新增 P13（8 条，含前端映射与总览上报断言）→ 106 PASS；
+  反向对照去掉 `_candidate_specs()` 过滤会转红 3 条。
+
+- 2026-12-24（续）：**zhanlu 通道检测不到新上线模型（Kimi-k3.1-pro）**。
+  现象：网关 `/gateway/v1/model/info` 已返回 `moma/kimi-k3.1-pro`（context 1048576、
+  output 65536、input text+image），但管理页「检测模型」只列 5 个静态模型。
+  根因：整条链路只认静态模型表 —— `model_probe.probe_zhanlu_direct` 取
+  `DEFAULT_MODELS + ch.models`、`probe_zhanlu_kilo` 取 `DEFAULT_MODELS + ch.model_table`；
+  两个适配器的 `_resolve()`/`list_models()` 也直接遍历 `self.model_table`。元数据早已
+  拉到了（`provider_meta()`），只是没拿来「发现新模型」。
+  修法：
+  ① `adapters/zhanlu.py` 新增 `discovered_models(fetch=True)`（从 `provider_meta()` 取
+     `moma/*`，排除 `moma/auto`，只认 `moma/` 命名空间）与 `full_model_table(fetch)`；
+     `_resolve()` 先命中静态表（零成本），未命中才拉元数据；`list_models()` 遍历
+     `full_model_table(fetch=False)`；未知模型报错文案用全表。
+  ② `adapters/zhanlu_kilo.py` 同形方法，但 `discovered_models(fetch=False)` 默认**只读
+     已缓存 `_meta`**：`supports_model()` 被探测/选路调用时不能为停用通道懒启动
+     `zl.exe serve`；`list_models()` 先 `provider_meta()` 落缓存再取全表。
+  ③ `model_probe`：`probe_zhanlu_direct(ch, adapter=None, fetch_meta=True)` /
+     `probe_zhanlu_kilo(ch, adapter=None)` 有适配器时并入发现条目（`source=provider-meta`、
+     `discovered=True`、窗口取官方 limit.context）；`probe_channel(ch, adapter=None,
+     fetch_meta=True)` 透传；Kilo 路径仅在 `_proc_alive()` 或已有 `_meta` 时读取，
+     不触网不拉进程。直连静态条目也带官方窗口（`admin_probe_models` 还会再用
+     `meta_for` 统一覆盖）。
+  ④ `admin_routes.admin_probe_models`：把 `pool.by_id(cid)` 的适配器传给 `probe_channel`，
+     note 里标注「含 N 个新发现模型」。
+  ⑤ `model_health._check_catalog_one`：清单核对传适配器且 `fetch_meta=False`（只读缓存，
+     不刷 token/不等网络），兼容单参探测函数（`TypeError` 回退 `probe_channel(ch)`，
+     测试替身只收 ch）。发现条目 `source=provider-meta` 非 `upstream`，`authoritative=False`，
+     不会被误判下架。
+  ⑥ 新模型只是「可被发现、可解析、可直连」；是否对外暴露仍由资源池白名单决定 —— 检测
+     勾选「加入当前池」后保存生效（`/v1/models` 是严格白名单，不会自动多出模型）。
+  实网只读核验（未重启服务、token 缓存有效期内）：`provider_meta()` 6 个模型，发现
+  `kimi-k3.1-pro`，`meta_for` 窗口 1048576/text+image，`list_models` 6 个，`probe_channel`
+  返回 6 条（1 条 discovered）。`tests/test_zhanlu_discover.py` 45 PASS；反向对照：去掉
+  `moma/` 命名空间过滤会多出 `qwen-x` 转红；全量 43 套测试通过（`test_model_health` 115）。

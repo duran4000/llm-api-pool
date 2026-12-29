@@ -571,12 +571,43 @@ class ZhanluKiloAdapter(Adapter):
 
     # ---------------------------------------------------------------- 模型
 
+    def discovered_models(self, fetch=False):
+        """官方 /provider 元数据里的模型 {短名: modelID}（含静态表之外的新模型）。
+
+        fetch=False 只读已缓存元数据：supports_model / _resolve 这类只读判断
+        不能为了发现模型去懒启动 zl serve（disabled 通道被探查时会拉起进程）。
+        新模型列表由 list_models()/探测接口先调 provider_meta() 落缓存后再取。
+        """
+        meta = (self.provider_meta() if fetch else self._meta) or {}
+        out = {}
+        for mid in meta:
+            if not isinstance(mid, str) or not mid.strip():
+                continue
+            key = mid.strip()
+            # 只认 moma/ 命名空间：网关元数据可能混有其它供应商/内部前缀，
+            # 不是本通道 zhanlu provider 能直连的模型。
+            if not key.startswith("moma/"):
+                continue
+            short = key.split("/", 1)[1]
+            if not short or short == "auto":
+                continue
+            out[short] = key
+        return out
+
+    def full_model_table(self, fetch=False):
+        """配置 model_table ∪ 官方元数据发现的新模型（配置表优先，顺序稳定）。"""
+        out = dict(self.model_table)
+        for short, mid in (self.discovered_models(fetch=fetch) or {}).items():
+            out.setdefault(short, mid)
+        return out
+
     def _resolve(self, client_model):
         key = (client_model or "").strip()
-        if key in self.model_table:
-            return key, self.model_table[key]
+        table = self.full_model_table(fetch=False)
+        if key in table:
+            return key, table[key]
         # 允许直接用 modelID（moma/xxx）
-        for short, mid in self.model_table.items():
+        for short, mid in table.items():
             if mid == key or mid.endswith("/" + key):
                 return short, mid
         return None, None
@@ -639,11 +670,12 @@ class ZhanluKiloAdapter(Adapter):
     def list_models(self):
         now = 1795659844
         meta = self.provider_meta()
+        table = self.full_model_table(fetch=False)
         return [
             {"id": short, "object": "model", "created": now,
              "owned_by": "zhanlu", "description": "Zhanlu 本地 CLI（" + mid + "）",
              "context_length": (meta.get(mid) or {}).get("context") or _CONTEXT_DEFAULT}
-            for short, mid in self.model_table.items()
+            for short, mid in table.items()
         ]
 
     def health(self):
@@ -944,7 +976,7 @@ class ZhanluKiloAdapter(Adapter):
             raise UpstreamError(
                 UPSTREAM_REJECTED,
                 "未知模型 %r；可用模型：%s"
-                % (client_model, ", ".join(self.model_table)),
+                % (client_model, ", ".join(self.full_model_table(fetch=False))),
                 status=400)
 
         base, auth = self._ensure_server()

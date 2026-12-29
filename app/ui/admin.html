@@ -55,6 +55,7 @@
   .pool-item .row-label { color:var(--muted); font-size:12px; line-height:20px;
                           white-space:nowrap; }
   .overview-table td { vertical-align:middle; }
+  #recent-body td { vertical-align:middle; }
   .cap-text { background:#eef2f7; color:#64748b; }
   .cap-image { background:#dbeafe; color:#1d4ed8; }
   .cap-audio { background:#ede9fe; color:#6d28d9; }
@@ -1917,6 +1918,7 @@ function clonePoolMeta(src, dst) {
 function poolCandidatesFromConfig(rawPool) {
   return ((rawPool && rawPool.candidates) || []).map(c => {
     const e = {id: c.id || c.model, providers: (c.providers || []).slice()};
+    if (c.enabled !== undefined) e.enabled = c.enabled !== false;
     clonePoolMeta(c, e);
     clonePoolMeta((modelPoolDraft || []).find(m => m.id === e.id), e);
     if (e.enabled === undefined) e.enabled = true;
@@ -1939,6 +1941,8 @@ function syncModelMeta(model, meta) {
 function poolCandidatesToConfig(list) {
   return (list || []).map(c => {
     const e = {model: c.id || c.model, providers: (c.providers || []).slice()};
+    // 勾选框状态要落盘：否则取消勾选后保存，刷新回来又变回启用。
+    if (c.enabled !== undefined) e.enabled = c.enabled !== false;
     for (const k of POOL_META_KEYS) {
       if (c[k] !== undefined) e[k] = JSON.parse(JSON.stringify(c[k]));
     }

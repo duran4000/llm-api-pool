@@ -328,7 +328,9 @@ def admin_overview(request: Request):
             meta = metas.get(mid) or next(
                 (m for m in cfg_pool if isinstance(m, dict)
                  and str(m.get("id")) == mid), {})
-            row = _model_row(mid, provs, meta, True)
+            # 候选可以单独勾掉（enabled=false）：这类行要在总览标「已停用」，
+            # 但它仍属于该池，providers 保持登记值不变。
+            row = _model_row(mid, provs, meta, meta.get("enabled", True) is not False)
             row["virtual_pool"] = pid
             rows.append(row)
         pool_views.append({
@@ -474,13 +476,16 @@ def admin_probe_models(cid: str, request: Request):
     ch = next((c for c in (cfg.get("channels") or []) if c.get("id") == cid), None)
     if ch is None:
         raise HTTPException(status_code=404, detail="未知通道 %r" % cid)
-    result = probe_channel(ch)
     # zhanlu_kilo（Kilo）/ zhanlu（直连）的内置清单只带手写 context_length；
     # 分别用 zl serve /provider 与直连 /gateway/v1/model/info 的官方模型
-    # 元数据覆盖，避免把推测值显示成实测窗口。
+    # 元数据覆盖，避免把推测值显示成实测窗口。适配器同时传给 probe_channel，
+    # 让官方元数据里新上线的模型（如 moma/kimi-k3.1-pro）也出现在检测清单里。
     kind = (ch.get("kind") or "").strip().lower()
+    adapter = None
     if kind in ("zhanlu_kilo", "zhanlu"):
         adapter = request.app.state.pool.by_id(cid)
+    result = probe_channel(ch, adapter=adapter)
+    if kind in ("zhanlu_kilo", "zhanlu"):
         if adapter is not None and hasattr(adapter, "meta_for"):
             used = 0
             for m in result.get("models") or []:
@@ -494,10 +499,15 @@ def admin_probe_models(cid: str, request: Request):
                     info["context"], inputs or "text")
                 used += 1
             if used:
-                result["note"] = (
-                    ("来源：zl serve /provider 官方模型元数据" if kind == "zhanlu_kilo"
-                     else "来源：直连 /gateway/v1/model/info 官方模型元数据")
-                    + "（%d 个模型的真实窗口与输入模态）" % used)
+                prefix = ("来源：zl serve /provider 官方模型元数据"
+                          if kind == "zhanlu_kilo"
+                          else "来源：直连 /gateway/v1/model/info 官方模型元数据")
+                new_n = sum(1 for m in (result.get("models") or [])
+                            if m.get("discovered"))
+                result["note"] = (prefix
+                                  + "（%d 个模型的真实窗口与输入模态%s）"
+                                  % (used,
+                                     "，含 %d 个新发现模型" % new_n if new_n else ""))
     return JSONResponse(result)
 
 

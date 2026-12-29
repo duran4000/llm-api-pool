@@ -409,7 +409,19 @@ class ModelHealth:
     def _check_catalog_one(self, model, cid, ch):
         """拉一次上游清单。只有 source=upstream 的结果算权威。"""
         try:
-            r = probe_channel(ch) or {}
+            # 传运行中的适配器：zhanlu / zhanlu_kilo 会并入官方元数据发现的新模型，
+            # 否则池里刚上线、未写进静态表的模型会被记成「清单中不存在」。
+            adapter = None
+            try:
+                p = self._get_pool()
+                adapter = p.by_id(cid) if p is not None else None
+            except Exception:  # noqa: BLE001
+                adapter = None
+            try:
+                r = probe_channel(ch, adapter=adapter, fetch_meta=False) or {}
+            except TypeError:
+                # 旧签名探测函数 / 测试替身（只收 ch）回退单参调用。
+                r = probe_channel(ch) or {}
             rows = [m for m in (r.get("models") or []) if isinstance(m, dict)]
             ids = {str(m.get("id")) for m in rows if m.get("id")}
             authoritative = bool(rows) and all(

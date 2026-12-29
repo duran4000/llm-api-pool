@@ -142,6 +142,8 @@ class AutoRouter:
                 if cid and cid not in clean:
                     clean.append(cid)
             cand = {"model": model, "providers": clean}
+            if "enabled" in item:
+                cand["enabled"] = item.get("enabled") is not False
             caps = item.get("capabilities")
             if isinstance(caps, str):
                 caps = caps.replace("，", ",").split(",")
@@ -174,7 +176,9 @@ class AutoRouter:
     def _candidate_specs(self):
         """展开候选项：显式配置优先；未配置则用资源池全部模型（按池内顺序）。"""
         if self.candidates:
-            return [(c["model"], list(c["providers"])) for c in self.candidates]
+            # 勾掉（enabled=false）的候选不参与选路/对外窗口/健康检测。
+            return [(c["model"], list(c["providers"])) for c in self.candidates
+                    if c.get("enabled", True)]
         return [(mid, list(item.get("providers") or []))
                 for mid, item in (getattr(self.pool, "model_pool", {}) or {}).items()]
 
@@ -436,7 +440,13 @@ class AutoRouter:
             "rotation_scope": self.rotation_scope,
             "preferred_models": (list(self.preferred_models)
                                  if self.preferred_models is not None else None),
-            "candidates": [{"model": m, "providers": p} for m, p in specs],
+            "candidates": [
+                # 保留 disabled 候选的状态，管理页/状态页能看出哪个被勾掉了；
+                # _candidate_specs() 已跳过 disabled，这里按原始列表补回 enabled。
+                {"model": c["model"], "providers": list(c["providers"]),
+                 "enabled": c.get("enabled", True)}
+                for c in (self.candidates or [])
+            ] if self.candidates else [{"model": m, "providers": p} for m, p in specs],
             "candidate_count": len(self._entries()),  # 只读，不推进 round_robin 游标
             "owned_by": "llm-api-pool",
         }
