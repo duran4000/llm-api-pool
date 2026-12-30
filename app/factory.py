@@ -6,7 +6,6 @@ import logging
 from base import Adapter
 from adapters.official import OfficialAdapter
 from adapters.mobilework import MobileWorkAdapter
-from adapters.zhanlu_kilo import ZhanluKiloAdapter
 from adapters.zhanlu import ZhanluAdapter
 from adapters.web import WebAdapter
 
@@ -16,7 +15,6 @@ _ADAPTER_KINDS = {
     "web": WebAdapter,
     "official": OfficialAdapter,
     "mobilework": MobileWorkAdapter,
-    "zhanlu_kilo": ZhanluKiloAdapter,
     "zhanlu": ZhanluAdapter,
     # "openai": OpenAiCompatAdapter,  # 预留：任意 OpenAI 兼容端点
 }

@@ -46,23 +46,19 @@ def test_reset_stats_accumulates_tokens_after_reset():
     print("OK tokens accumulate across reset")
 
 
-def test_model_probe_zhanlu_kilo_registered():
+def test_model_probe_zhanlu_registered():
     import model_probe
-    assert "zhanlu_kilo" in model_probe._PROBES, "zhanlu_kilo 必须注册模型探测，否则清单核对计为失败"
     assert "zhanlu" in model_probe._PROBES, "zhanlu（直连）必须注册模型探测"
-    out, note, err = model_probe.probe_zhanlu_kilo({"kind": "zhanlu_kilo", "id": "zhanlu-kilo"})
+    out, note, err = model_probe.probe_zhanlu_direct({"kind": "zhanlu", "id": "zhanlu"})
     assert not err, err
     ids = {m["id"] for m in out}
-    # 2026-12-15 起与其他供应商一致：探测清单报裸名，对外由 @zhanlu 限定
-    assert "deepseek-v4.1-flash" in ids
-    assert "qwen3.6-35b-a3b" in ids
+    assert "glm-5.3" in ids, ids
     assert not any(i.startswith("zhanlu") for i in ids), ids
-    assert len(out) >= 5
     print("OK zhanlu probe registered, models=", len(out))
 
 
 if __name__ == "__main__":
     test_reset_stats_keeps_tokens()
     test_reset_stats_accumulates_tokens_after_reset()
-    test_model_probe_zhanlu_kilo_registered()
+    test_model_probe_zhanlu_registered()
     print("ALL PASS")

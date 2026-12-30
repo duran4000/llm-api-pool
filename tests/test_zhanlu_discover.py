@@ -5,8 +5,7 @@
   - ZhanluAdapter 从 /gateway/v1/model/info 元数据发现 moma/*（排除 moma/auto）
   - 配置 model_table 优先，新模型追加在后
   - _resolve / supports_model / list_models / chat 都能用新模型
-  - ZhanluKiloAdapter 只读已缓存 _meta，不因探测懒启动 zl serve
-  - model_probe.probe_zhanlu_direct / probe_zhanlu_kilo / probe_channel 并入发现条目
+  - model_probe.probe_zhanlu_direct / probe_channel 并入发现条目
 """
 import json
 import os
@@ -17,7 +16,6 @@ sys.path.insert(0, APP)
 sys.path.insert(0, os.path.join(APP, "adapters"))
 
 import adapters.zhanlu as zmod  # noqa: E402
-import adapters.zhanlu_kilo as kmod  # noqa: E402
 import model_probe  # noqa: E402
 
 PASS, FAIL = [], []
@@ -142,39 +140,6 @@ def t_direct_meta_fail():
         check("%s 静态模型仍可解析" % label, a._resolve("glm-5.3")[1] == "moma/glm-5.3")
 
 
-def t_kilo_cache_only():
-    print("== Kilo：只读已缓存元数据，不懒启动 ==")
-    a = kmod.ZhanluKiloAdapter.from_config("zl", {
-        "name": "t", "zl_path": "/nonexistent/zl.exe"})
-    called = {"meta": 0}
-    orig = a.provider_meta
-
-    def spy(*x, **kw):
-        called["meta"] += 1
-        return orig(*x, **kw)
-    a.provider_meta = spy
-    # 未起 serve、未缓存元数据：发现必须为空且不调用 provider_meta
-    check("未缓存时不启动", a.discovered_models(fetch=False) == {} and called["meta"] == 0,
-          called)
-    ids = [m["id"] for m in a.list_models()]
-    check("list_models 仍 5 个（provider_meta 失败降级）", len(ids) == 5, ids)
-    # 预置缓存元数据（模拟 zl serve /provider 已返回）
-    a._meta = {
-        "moma/kimi-k3.1-pro": {"context": 1048576, "output": 65536,
-                                "input": {"text": True, "image": True}},
-        "moma/glm-5.3": {"context": 1048576, "output": 131072,
-                         "input": {"text": True}},
-        "moma/auto": {"context": 0, "output": 0, "input": {"text": True}},
-    }
-    disc = a.discovered_models(fetch=False)
-    check("缓存发现新模型", disc.get("kimi-k3.1-pro") == "moma/kimi-k3.1-pro", disc)
-    check("缓存排除 auto", "auto" not in disc, disc)
-    check("缓存后 _resolve 新模型",
-          a._resolve("kimi-k3.1-pro") == ("kimi-k3.1-pro", "moma/kimi-k3.1-pro"))
-    table = a.full_model_table(fetch=False)
-    check("full_model_table 并入", table.get("kimi-k3.1-pro") == "moma/kimi-k3.1-pro", table)
-
-
 def t_probe_direct():
     print("== 探测：直连并入发现条目 ==")
     ch = {"id": "zhanlu", "kind": "zhanlu",
@@ -252,49 +217,6 @@ def t_probe_direct():
           "kimi-k3.1-pro" in {m["id"] for m in r4["models"]}, r4["models"])
 
 
-def t_probe_kilo():
-    print("== 探测：Kilo 不懒启动、有缓存才并入 ==")
-
-    class NotStartedKilo(object):
-        _meta = None
-
-        def _proc_alive(self):
-            return False
-
-        def provider_meta(self, *a, **kw):
-            raise AssertionError("探测不得为未启动通道拉起 zl serve")
-
-        def discovered_models(self, fetch=False):
-            return {}
-
-    ch = {"id": "zhanlu-kilo", "kind": "zhanlu_kilo"}
-    r = model_probe.probe_channel(ch, adapter=NotStartedKilo())
-    check("未启动 Kilo 返回内置 5 个", len(r["models"]) == 5, len(r["models"]))
-
-    class CachedKilo(object):
-        _meta = {"moma/kimi-k3.1-pro": {"context": 1048576, "output": 65536,
-                                        "input": {"text": True, "image": True}},
-                 "moma/auto": {"context": 0, "output": 0, "input": {"text": True}}}
-
-        def _proc_alive(self):
-            return True
-
-        def provider_meta(self, *a, **kw):
-            return self._meta
-
-        def discovered_models(self, fetch=False):
-            return {"kimi-k3.1-pro": "moma/kimi-k3.1-pro"}
-
-    r2 = model_probe.probe_channel(ch, adapter=CachedKilo())
-    ids = {m["id"]: m for m in r2["models"]}
-    check("Kilo 发现并入", ids.get("kimi-k3.1-pro", {}).get("source") == "provider-meta", ids)
-    check("Kilo 新模型窗口", ids.get("kimi-k3.1-pro", {}).get("context_length") == 1048576,
-          ids.get("kimi-k3.1-pro"))
-    check("Kilo builtin 仍 5 个",
-          sum(1 for m in r2["models"] if m.get("source") == "builtin") == 5,
-          [m["source"] for m in r2["models"]])
-
-
 def t_source_checks():
     print("== 调用点接线（源码断言）==")
     root = os.path.dirname(APP)
@@ -313,9 +235,7 @@ def t_source_checks():
 def main():
     t_direct()
     t_direct_meta_fail()
-    t_kilo_cache_only()
     t_probe_direct()
-    t_probe_kilo()
     t_source_checks()
     print("\nTOTAL PASS=%d FAIL=%d" % (len(PASS), len(FAIL)))
     if FAIL:

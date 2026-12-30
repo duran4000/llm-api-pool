@@ -409,7 +409,7 @@ class ModelHealth:
     def _check_catalog_one(self, model, cid, ch):
         """拉一次上游清单。只有 source=upstream 的结果算权威。"""
         try:
-            # 传运行中的适配器：zhanlu / zhanlu_kilo 会并入官方元数据发现的新模型，
+            # 传运行中的适配器：zhanlu 会并入官方元数据发现的新模型，
             # 否则池里刚上线、未写进静态表的模型会被记成「清单中不存在」。
             adapter = None
             try:

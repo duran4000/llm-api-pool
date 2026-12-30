@@ -3,7 +3,7 @@
 
 背景：2026-12-14 deepseek-latest-flash 卡死 600s 超时后触发通道熔断，
 冷却 300s 连累后续所有正常请求。修复：超时类错误标记 no_breaker=True，
-只切换通道、不计入熔断计数；同时把 zhanlu 默认 timeout 降到 90s。
+只切换通道、不计入熔断计数。
 
 覆盖：
   T1 UpstreamError no_breaker 标志默认值 / 显式置位
@@ -11,7 +11,6 @@
   T3 连续多次瞬态故障不触发熔断（通道仍可用）
   T4 一次真实故障仍按阈值熔断
   T5 瞬态故障后紧接成功，通道保持 closed
-  T6 zhanlu 适配器默认 timeout=90，且超时抛错带 no_breaker
 
 运行：C:/Python314/python.exe tests/test_transient_no_breaker.py
 """
@@ -101,20 +100,6 @@ def main():
     p3._on_success(a3)
     snap3 = p3._breakers["zhanlu"].snapshot()
     check("T5 瞬态故障后成功仍 closed", snap3["state"] == "closed", snap3)
-
-    # T6 zhanlu 适配器默认 timeout 与超时错误标志
-    try:
-        import zhanlu_kilo as zmod
-        adapter = zmod.ZhanluKiloAdapter("zhanlu", "Zhanlu", 8)
-        check("T6 zhanlu 默认 timeout=90", adapter.timeout == 90.0, adapter.timeout)
-    except Exception as e:
-        # 环境差异时退化为检查源码文本
-        src = open(os.path.join(os.path.dirname(__file__), "..", "app", "adapters", "zhanlu_kilo.py"),
-                   encoding="utf-8").read()
-        check("T6 zhanlu 默认 timeout=90(源码)", "timeout=90.0" in src, repr(e))
-    src = open(os.path.join(os.path.dirname(__file__), "..", "app", "adapters", "zhanlu_kilo.py"),
-               encoding="utf-8").read()
-    check("T6 超时抛错带 no_breaker", "no_breaker=True" in src)
 
     print("\n=== %d passed, %d failed ===" % (PASS, FAIL))
     return 1 if FAIL else 0

@@ -6,7 +6,6 @@
 - official：GET {base_url}/models（OpenAI 标准），失败给出明确原因
 - mobilework：读端口文件 -> 试探本地代理 /v1/models -> 失败回退配置里的 model_table
 - web：DeepSeek 网页无模型发现接口，返回内置清单并注明来源
-- zhanlu_kilo（本地 Kilo CLI 桥接）：内置清单 + 已缓存的 zl /provider 元数据里发现的 moma/* 模型
 - zhanlu（直连）：保存的模型映射 + /gateway/v1/model/info 官方元数据里发现的 moma/* 模型
 
 返回统一结构：
@@ -160,56 +159,6 @@ def _zhanlu_discovered_entries(discovered, meta, kind_label, source_entry):
     return extra
 
 
-def probe_zhanlu_kilo(ch, adapter=None):
-    """Zhanlu 经 zl CLI 内部鉴权，无裸 /models 端点；返回内置清单 + 元数据发现。
-
-    模型表与 ZhanluKiloAdapter.DEFAULT_MODELS 保持一致（通道可用 model_table 覆盖）。
-    有运行中的适配器时并入它已缓存的 zl serve /provider 元数据里发现的 moma/*
-    模型（新上线模型不改代码也能列出来）。**仅在元数据已缓存/zl serve 已存活时
-    读取**：探测不能为停用通道懒启动 zl.exe 进程。不联网、不消耗 token；
-    清单核对不该把「未知通道类型」计成一次失败探测，否则会把模型可用率的
-    分母灌水拉低（health_ok/health_total）。
-    """
-    try:
-        from adapters.zhanlu_kilo import DEFAULT_MODELS
-    except Exception:
-        DEFAULT_MODELS = {
-            "deepseek-v4.1-flash": "moma/deepseek-v4.1-flash",
-            "deepseek-latest-flash": "moma/deepseek-latest-flash",
-            "glm-5.3": "moma/glm-5.3",
-            "glm-5.3-flash": "moma/glm-5.3-flash",
-            "qwen3.6-35b-a3b": "moma/qwen3.6-35b-a3b",
-        }
-    table = dict(DEFAULT_MODELS)
-    table.update(ch.get("model_table") or {})
-    # 裸模型名上报，与其他供应商一样由资源池/aggregate_models 追加 @通道。
-    out = [
-        # 不带手写上下文：真实窗口由 zl serve /provider 的 limit.context 提供，
-        # admin_routes.admin_probe_models 会用官方元数据覆盖这里。
-        _entry(short, owned_by="zhanlu", source="builtin",
-               context_length=0, desc="Zhanlu 本地 CLI（" + mid + "）")
-        for short, mid in table.items()
-    ]
-    meta, discovered = {}, {}
-    if adapter is not None and hasattr(adapter, "discovered_models"):
-        try:
-            alive_fn = getattr(adapter, "_proc_alive", None)
-            alive = bool(alive_fn()) if callable(alive_fn) else False
-            if alive or getattr(adapter, "_meta", None) is not None:
-                meta = adapter.provider_meta() or {}
-                discovered = adapter.discovered_models(fetch=False) or {}
-        except Exception:  # noqa: BLE001 - 探测不因发现失败而失败
-            meta, discovered = {}, {}
-    extra = [
-        e for e in _zhanlu_discovered_entries(
-            discovered, meta, "Zhanlu 本地 CLI", "provider-meta")
-        if e["id"] not in table
-    ]
-    if extra:
-        out.extend(extra)
-    return out, "来源：Zhanlu 内置清单（zl CLI 无 /models 接口）", ""
-
-
 def probe_zhanlu_direct(ch, adapter=None, fetch_meta=True):
     """直连通道：无对外 /models 接口，读配置里的模型映射 + 官方元数据发现。
 
@@ -264,7 +213,6 @@ _PROBES = {
     "official": probe_official,
     "mobilework": probe_mobilework,
     "web": probe_web,
-    "zhanlu_kilo": probe_zhanlu_kilo,
     "zhanlu": probe_zhanlu_direct,
 }
 
@@ -272,7 +220,7 @@ _PROBES = {
 def probe_channel(ch, adapter=None, fetch_meta=True):
     """探测单个通道的模型列表。ch 为配置中的通道字典。
 
-    adapter 可选：传入运行中的适配器实例时，zhanlu / zhanlu_kilo 会并入其
+    adapter 可选：传入运行中的适配器实例时，zhanlu 会并入其
     官方元数据里发现的新模型（不传则仍按静态/配置清单，保持兼容）。
     fetch_meta=False 时直连只读已缓存元数据（后台清单核对用，不触网）。
     """
@@ -284,8 +232,6 @@ def probe_channel(ch, adapter=None, fetch_meta=True):
     try:
         if adapter is not None and kind == "zhanlu":
             models, note, error = fn(ch, adapter=adapter, fetch_meta=fetch_meta)
-        elif adapter is not None and kind == "zhanlu_kilo":
-            models, note, error = fn(ch, adapter=adapter)
         else:
             models, note, error = fn(ch)
     except Exception as e:

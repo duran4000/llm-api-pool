@@ -59,7 +59,7 @@ def upstream_error_text(raw, limit=300):
     """把上游原始响应文本解析成可读错误消息。
 
     JSON 错误体走 upstream_error_message（嵌套/扁平结构均可），其余按原文截断。
-    2026-12-18：MobileWork / Zhanlu Kilo 之前把 detail 原始 JSON 直接拼进提示，
+    2026-12-18：MobileWork / Zhanlu 之前把 detail 原始 JSON 直接拼进提示，
     上游若返回扁平 errorMessage 同样是不可读的字典文本。
     """
     if isinstance(raw, (bytes, bytearray)):

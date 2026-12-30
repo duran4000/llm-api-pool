@@ -318,6 +318,10 @@ def test_healthz_async_and_lag_watch():
     check("healthz 不调 pool.snapshot()", "adapters = pool.snapshot()" not in seg)
     check("有事件循环卡顿探针", "async def _loop_lag_watch" in app_src
           and "asyncio.create_task(_loop_lag_watch())" in app_src)
+    i = app_src.find("async def _loop_lag_watch")
+    seg = app_src[i:app_src.find("\ndef create_app", i)]
+    check("卡顿栈打印最内层帧", "traceback.format_stack(frame)" in seg
+          and "frames[-25:]" in seg)
 
 
 if __name__ == "__main__":

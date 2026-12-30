@@ -2,13 +2,11 @@
 """zhanlu：湛卢直连通道（标准 OpenAI 兼容，绕过本地 agent 中间层）。
 
 与 zhanlu 通道的区别：
-  - zhanlu_kilo（kind="zhanlu_kilo"，通道 id 通常 zhanlu-kilo）：走 `zl.exe serve` 的 Kilo 协议（session/message/parts），带 agent 工具循环，
-    需要静默保活、重放去重、abort、进度文本处理；
   - zhanlu（直连）：用本机登录凭据自签 DPoP，直连 aigateway 的 /v1/chat/completions，
     上游就是标准 OpenAI 流，没有后台 agent 任务，SSE 原样透传即可。
 
 安全/运维约定（见 DEVNOTES）：
-  - 只作为主用通道；启用它时必须停用 zhanlu-kilo / 官方客户端，避免争用会轮换的
+  - 只作为主用通道；启用它时必须停用官方客户端，避免争用会轮换的
     refreshToken（轮换只写本模块缓存，不回写官方 auth 文件）。
   - 账号走的是用户自己的额度；绕过官方客户端可能违反服务条款，有封号风险。
 """
@@ -38,8 +36,7 @@ _CONTEXT_DEFAULT = 1048576
 _META_TIMEOUT = 20.0
 
 
-# 旧调用点兼容：解析实现已抽到 base.upstream_error_message（official/mobilework/
-# zhanlu_kilo 共用同一份可读错误解析）；保留模块级别名，测试与内部调用不受影响。
+# 旧调用点兼容：解析实现已抽到 base.upstream_error_message；保留模块级别名。
 class ZhanluAdapter(Adapter):
     kind = "zhanlu"
 
@@ -55,7 +52,8 @@ class ZhanluAdapter(Adapter):
         self._http_get = http_get    # 可注入：元数据 GET，测试用假响应
         self._auth = ZhanluDirectAuth(
             base_dir=base_dir, computer_id=computer_id, gateway=self.gateway,
-            opener=opener)
+            opener=opener, writeback=True,
+            ca_bundle=extra.get("ca_bundle"))
         self._models_cache = None
         self._models_ts = 0.0
         self._models_lock = threading.Lock()
@@ -81,6 +79,7 @@ class ZhanluAdapter(Adapter):
             timeout=float(ch.get("timeout", 120)),
             model_table=mt,
             gateway=ch.get("gateway") or None,
+            ca_bundle=ch.get("ca_bundle") or None,
         )
 
     # ---------------------------------------------------------------- 模型
@@ -239,7 +238,9 @@ class ZhanluAdapter(Adapter):
         import urllib.error
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=_META_TIMEOUT) as resp:
+            with urllib.request.urlopen(
+                    req, timeout=_META_TIMEOUT,
+                    context=self._auth.http_context()) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as he:
             return he.code, {}
@@ -283,7 +284,8 @@ class ZhanluAdapter(Adapter):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            resp = urllib.request.urlopen(req, timeout=self.timeout)
+            resp = urllib.request.urlopen(
+                req, timeout=self.timeout, context=self._auth.http_context())
             return resp.status, resp
         except urllib.error.HTTPError as he:
             # 4xx/5xx 是上游的明确答复（如模型未开通 400、风控 429），要按状态码

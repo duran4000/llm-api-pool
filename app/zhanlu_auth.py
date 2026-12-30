@@ -18,6 +18,7 @@
 import base64
 import json
 import os
+import ssl
 import threading
 import time
 import uuid
@@ -37,6 +38,44 @@ PROFILE_AAD = "zhanlu-profile-v2"
 DEVICE_AAD = "zhanlu-device-v1"
 # accessToken 提前 90s 刷新，避免边界 401
 _TOKEN_SKEW_SEC = 90.0
+# 灵畿内网 CA：Python 3.14 的 ssl.create_default_context 默认开 VERIFY_X509_STRICT，
+# 会拒绝 CMCA Internal Root/Server CA 的 BasicConstraints 非 critical（Node 客户端能过）。
+# 只清 STRICT，仍保留完整链校验与主机名校验。
+_CA_FILENAME = "cmcc-internal-ca-bundle.pem"
+_CA_FALLBACK = "X:/opengpt/Zhanlu/resources/app/zhanlu-agent/resources/cmcc-internal-ca-bundle.pem"
+_SSL_CTX = None
+
+
+def _find_ca_bundle(explicit=None):
+    cands = []
+    if explicit:
+        cands.append(explicit)
+    env = os.environ.get("ZHANLU_CA_BUNDLE")
+    if env:
+        cands.append(env)
+    ext = os.environ.get("ZHANLU_EXTENSION_PATH")
+    if ext:
+        cands.append(os.path.join(ext, "resources", _CA_FILENAME))
+    cands.append(_CA_FALLBACK)
+    for p in cands:
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
+def ssl_context(ca_bundle=None):
+    """直连网关 TLS 上下文：加载官方客户端内网 CA，仅关闭严格 BasicConstraints 校验。"""
+    global _SSL_CTX
+    if ca_bundle:
+        ctx = ssl.create_default_context(cafile=ca_bundle)
+        ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        return ctx
+    if _SSL_CTX is None:
+        ca = _find_ca_bundle()
+        ctx = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
+        ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        _SSL_CTX = ctx
+    return _SSL_CTX
 
 
 def _b64u(raw):
@@ -60,22 +99,26 @@ class ZhanluDirectAuth(object):
     """湛卢直连鉴权器。线程安全；access_token 带缓存与自动刷新。"""
 
     def __init__(self, base_dir=None, computer_id=None, cloud_base=None,
-                 gateway=None, opener=None, token_cache=None, writeback=False):
+                 gateway=None, opener=None, token_cache=None, writeback=False,
+                 ca_bundle=None):
         self._base = base_dir or os.path.join(os.path.expanduser("~"), _XZHANLU)
         self._cloud_base = (cloud_base or DEFAULT_CLOUD_BASE).rstrip("/")
         self._gateway = (gateway or DEFAULT_GATEWAY).rstrip("/")
         self._opener = opener  # 可注入：call(method,url,headers,body)->(status,dict)
         self._cache_path = token_cache or os.path.join(self._base, TOKEN_CACHE)
         self._writeback = bool(writeback)
+        self._ca_bundle = ca_bundle or _find_ca_bundle()
         self._lock = threading.RLock()
         # 内存缓存
         self._key = None
         self._profile = None
         self._session_id = None
+        self._cloud_session_id = None
         self._refresh_token = None
         self._access_token = None
         self._access_expires = 0.0
         self._gateways = None
+        self._channel = "ecloud"
         self._priv = None
         self._pub_jwk = None
         self._computer_id = computer_id
@@ -103,40 +146,72 @@ class ZhanluDirectAuth(object):
         except Exception:
             raise DirectAuthError("凭据解密失败（主密钥或 AAD 不匹配）")
 
-    def _load_credentials(self):
-        if self._loaded:
+    @staticmethod
+    def _channel_of(acc):
+        md = acc.get("metadata") or {}
+        lt = str(md.get("loginType") or "")
+        le = str(md.get("loginEnv") or "")
+        return "lingji" if (lt == "lingji_sso" or le == "lingji") else "ecloud"
+
+    @staticmethod
+    def _active_account(auth):
+        """官方客户端当前 active 的账户；灵畿与移动云共用同一套 DPoP 协议，只是网关不同。"""
+        accounts = (auth.get("accounts") or {})
+        for acc in accounts.values():
+            if isinstance(acc, dict) and acc.get("active") is True:
+                return acc, ZhanluDirectAuth._channel_of(acc)
+        for name in ("lingji", "ecloud"):
+            acc = accounts.get(name)
+            if isinstance(acc, dict):
+                return acc, ZhanluDirectAuth._channel_of(acc)
+        raise DirectAuthError("auth_zhanlu.json 无可用账户")
+
+    def _profile_of(self, acc):
+        md = acc.get("metadata") or {}
+        pc = md.get("profileCipher")
+        if isinstance(pc, str):
+            pc = json.loads(pc)
+        if not pc:
+            raise DirectAuthError("profileCipher 缺失")
+        return json.loads(self._dec(
+            pc.get("iv"), pc.get("data"), pc.get("tag"),
+            PROFILE_AAD).decode("utf-8"))
+
+    def _load_credentials(self, force=False, use_cache=True):
+        if self._loaded and not force:
             return
         with self._lock:
-            if self._loaded:
+            if self._loaded and not force:
                 return
             self._key = self._read(".zhanlu-auth.key")
             if len(self._key) != 32:
                 raise DirectAuthError("主密钥长度不是 32 字节")
 
             auth = json.loads(self._read("auth_zhanlu.json").decode("utf-8"))
-            acc = (auth.get("accounts") or {}).get("ecloud")
-            if not acc:
-                raise DirectAuthError("auth_zhanlu.json 无 ecloud 账户")
+            acc, channel = self._active_account(auth)
             md = acc.get("metadata") or {}
+            self._channel = channel
             self._session_id = self._dec(
                 md.get("iv"), acc.get("key"), md.get("tag")).decode("utf-8")
 
-            pc = md.get("profileCipher")
-            if isinstance(pc, str):
-                pc = json.loads(pc)
-            prof = json.loads(self._dec(
-                pc.get("iv"), pc.get("data"), pc.get("tag"),
-                PROFILE_AAD).decode("utf-8"))
+            prof = self._profile_of(acc)
             cs = prof.get("cloudSession")
             if isinstance(cs, str):
                 cs = json.loads(cs)
             self._profile = prof
+            self._cloud_session_id = str(cs.get("sessionId") or "")
             self._refresh_token = cs.get("refreshToken")
             if not self._refresh_token:
                 raise DirectAuthError("profile 内无 refreshToken")
             if cs.get("cloudBaseUrl"):
                 self._cloud_base = str(cs["cloudBaseUrl"]).rstrip("/")
-            self._gateways = cs.get("gateways") or []
+            elif prof.get("modelBaseUrl"):
+                self._cloud_base = str(prof["modelBaseUrl"]).rstrip("/").replace(
+                    "/aigateway", "/zhanlu-cloud")
+            if cs.get("gateways"):
+                self._gateways = cs["gateways"]
+            elif prof.get("modelBaseUrl"):
+                self._gateways = [{"id": "official", "baseUrl": prof["modelBaseUrl"]}]
 
             dev = json.loads(self._read(".zhanlu-device.json").decode("utf-8"))
             jwk = json.loads(self._dec(
@@ -148,7 +223,8 @@ class ZhanluDirectAuth(object):
                 self._computer_id = self._read_computer_id()
 
             # 优先读本模块自己的 token 缓存（refreshToken 轮换后只更新这里）
-            self._load_cache()
+            if use_cache:
+                self._load_cache()
             self._loaded = True
 
     def _read_computer_id(self):
@@ -181,6 +257,12 @@ class ZhanluDirectAuth(object):
                 c = json.load(f)
         except (OSError, ValueError):
             return
+        # 官方客户端换登录通道/账号后 sessionId 会变；旧缓存里的 refreshToken 属于
+        # 上一个 session，继续用会一直拿旧账号额度（「预算已超限」）并与客户端互踢。
+        if self._cloud_session_id and c.get("sessionId") != self._cloud_session_id:
+            return
+        if c.get("channel") and c["channel"] != self._channel:
+            return
         if c.get("refreshToken"):
             self._refresh_token = c["refreshToken"]
         self._access_token = c.get("accessToken")
@@ -192,6 +274,8 @@ class ZhanluDirectAuth(object):
 
     def _save_cache(self):
         c = {
+            "sessionId": self._cloud_session_id,
+            "channel": self._channel,
             "refreshToken": self._refresh_token,
             "accessToken": self._access_token,
             "accessExpiresAt": int(self._access_expires * 1000),
@@ -234,6 +318,10 @@ class ZhanluDirectAuth(object):
 
     # ------------------------------------------------------------ refresh
 
+    def http_context(self):
+        """供适配器直连网关请求复用的 TLS 上下文。"""
+        return ssl_context(self._ca_bundle)
+
     def _http(self, method, url, headers, body):
         """发请求；返回 (status, dict)。默认用 urllib，可注入。"""
         if self._opener is not None:
@@ -243,7 +331,8 @@ class ZhanluDirectAuth(object):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(
+                    req, timeout=20, context=self.http_context()) as resp:
                 raw = resp.read().decode("utf-8", "replace")
                 return resp.status, (json.loads(raw) if raw else {})
         except urllib.error.HTTPError as exc:
@@ -255,7 +344,51 @@ class ZhanluDirectAuth(object):
         except urllib.error.URLError:
             raise DirectAuthError("网关不可达")
 
-    def _do_refresh(self):
+    def _writeback_refresh_token(self, used_refresh_token):
+        """把轮换后的 refreshToken 写回官方 auth_zhanlu.json，避免与客户端互踢。
+
+        服务端严格轮换 refreshToken：谁先刷新谁拿到下一枚，旧的一律 INVALID_REFRESH_TOKEN。
+        中转与官方客户端共用同一 active 账号时，必须把新 token 同步回官方凭据文件；
+        写前做 CAS 校验（sessionId 与刷新时用的旧 token 都未变），绝不覆盖客户端
+        在并发期间写下的更新值。
+        """
+        if not self._writeback or not self._refresh_token:
+            return
+        try:
+            path = os.path.join(self._base, "auth_zhanlu.json")
+            auth = json.loads(self._read("auth_zhanlu.json").decode("utf-8"))
+            acc, _ = self._active_account(auth)
+            prof = self._profile_of(acc)
+            cs = prof.get("cloudSession")
+            cs = json.loads(cs) if isinstance(cs, str) else cs
+            if not isinstance(cs, dict):
+                return
+            if str(cs.get("sessionId") or "") != self._cloud_session_id:
+                return  # 客户端已换账号/重登，别回写旧会话
+            if cs.get("refreshToken") != used_refresh_token:
+                return  # 客户端已经抢先轮换，它的值更新
+            cs["refreshToken"] = self._refresh_token
+            prof["cloudSession"] = json.dumps(cs, ensure_ascii=False, separators=(",", ":"))
+            iv = os.urandom(12)
+            aes = AESGCM(self._key)
+            enc = aes.encrypt(iv, json.dumps(
+                prof, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                PROFILE_AAD.encode("utf-8"))
+            import base64 as _b64
+            acc["metadata"]["profileCipher"] = json.dumps({
+                "iv": _b64.b64encode(iv).decode("ascii"),
+                "data": _b64.b64encode(enc[:-16]).decode("ascii"),
+                "tag": _b64.b64encode(enc[-16:]).decode("ascii"),
+            }, separators=(",", ":"))
+            tmp = path + ".direct-tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(auth, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, path)
+        except Exception:
+            # 回写失败不影响本次请求（自有缓存已保存轮换 token）
+            pass
+
+    def _do_refresh(self, _retried=False):
         url = self._cloud_base + "/api/client-auth/refresh"
         proof = self._dpop_proof("POST", url, with_computer_id=True)
         headers = {
@@ -263,10 +396,15 @@ class ZhanluDirectAuth(object):
             "DPoP": proof,
             "X-Request-Id": uuid.uuid4().hex,
         }
+        used = self._refresh_token
         status, j = self._http("POST", url, headers, {
-            "refreshToken": self._refresh_token,
+            "refreshToken": used,
             "operationId": uuid.uuid4().hex,
         })
+        if status == 401 and not _retried and self._channel == "lingji":
+            # 官方客户端可能刚抢先轮换过 refreshToken；重读磁盘凭据再试一次。
+            self._load_credentials(force=True, use_cache=False)
+            return self._do_refresh(_retried=True)
         if status != 200 or not j.get("accessToken"):
             # 不打印 j 的内容（可能含错误详情/凭据片段）
             raise DirectAuthError("刷新 accessToken 失败（HTTP %s）" % status)
@@ -281,9 +419,9 @@ class ZhanluDirectAuth(object):
                 pass
         if j.get("refreshToken"):
             self._refresh_token = j["refreshToken"]  # 轮换
-        if j.get("cloudBaseUrl"):
-            pass
         self._save_cache()
+        if self._channel == "lingji":
+            self._writeback_refresh_token(used)
 
     def access_token(self):
         with self._lock:

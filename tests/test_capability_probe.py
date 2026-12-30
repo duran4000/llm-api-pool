@@ -244,14 +244,6 @@ def main():
     check("元数据缺失不缓存", p15.get("no-such", "zhanlu") is None, r15)
     check("元数据缺失按基线失败处理", "基线请求失败" in r15["detail"], r15.get("detail"))
 
-    p16 = CapabilityProbe()
-    direct_kilo = FakeMetaAdapter("zhanlu_kilo", info_full)
-    r16 = p16.detect(direct_kilo, "m1", "zhanlu-kilo")
-    check("zhanlu_kilo 仍走官方元数据", r16["ok"] is True
-          and r16["capabilities"] == ["text", "image"], r16)
-    check("zhanlu_kilo 文案仍为 zl /provider", "zl /provider" in r16["detail"],
-          r16["detail"])
-
     print("\n=== %d passed, %d failed ===" % (PASS, FAIL))
     return 1 if FAIL else 0
 

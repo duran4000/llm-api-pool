@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """元数据缓存过期时绝不阻塞 /healthz→list_models 与请求主链→supports_model。
 
-2026-12-30 托盘自愈重启的第二个根因：zhanlu / zhanlu_kilo 的 provider_meta
+2026-12-30 托盘自愈重启的第二个根因：zhanlu 的 provider_meta
 缓存 3600s 过期后，在 healthz 和请求主链上同步做 20s HTTP，把 healthz 卡到
 超时，托盘 should_heal 判「已停止」重启服务。本测试用慢 HTTP 夹具锁住退化。
 """
@@ -12,7 +12,6 @@ import time
 
 sys.path.insert(0, "app")
 from adapters import zhanlu as zmod
-from adapters import zhanlu_kilo as kmod
 
 PASS = 0
 FAIL = 0
@@ -99,47 +98,8 @@ def t_direct():
     check("只刷新一次", delay["calls"] == 2, delay["calls"])
 
 
-def t_kilo():
-    print("== Kilo：过期刷新不阻塞 healthz ==")
-    delay = {"s": 0.35, "calls": 0}
-    finished = threading.Event()
-
-    a = kmod.ZhanluKiloAdapter.from_config("zl", {
-        "name": "t", "zl_path": "/nonexistent/zl.exe"})
-    rows = [{"id": "zhanlu", "models": {
-        "moma/kimi-k3.1-pro": {"limit": {"context": 1048576, "output": 65536},
-                               "capabilities": {"input": {"text": True}}}}}]
-
-    def fake_request(method, path, auth=None, base=None, timeout=None):
-        delay["calls"] += 1
-        time.sleep(delay["s"])
-        finished.set()
-        return {"all": rows}
-
-    a._ensure_server = lambda: ("http://127.0.0.1:1", {})
-    a._request = fake_request
-    delay["s"] = 0.0
-    a.provider_meta()
-    delay["s"] = 0.35
-    finished.clear()
-    a._meta_ts = time.time() - 7200
-
-    t0 = time.perf_counter()
-    ids = [m["id"] for m in a.list_models()]
-    dt = time.perf_counter() - t0
-    check("list_models 立即返回", dt < 0.1, "%.3fs" % dt)
-    check("旧缓存不丢静态模型", "glm-5.3" in ids)
-
-    check("后台线程完成", finished.wait(3.0))
-    time.sleep(0.05)
-    table = a.full_model_table(fetch=False)
-    check("刷新后新模型可见", "kimi-k3.1-pro" in table, list(table))
-    check("只刷新一次", delay["calls"] == 2, delay["calls"])
-
-
 def main():
     t_direct()
-    t_kilo()
     print("TOTAL PASS=%d FAIL=%d" % (PASS, FAIL))
     return 1 if FAIL else 0
 

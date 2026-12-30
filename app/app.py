@@ -66,14 +66,12 @@ if CONFIG_MIGRATE_NOTE:
 def load_config(path=CONFIG_PATH):
     with open(path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
-    # 旧配置的 kind 命名迁移（zhanlu -> zhanlu_kilo、zhanlu1 -> zhanlu）。
-    # 这里是内存兜底迁移；磁盘写回由启动时的 _migrate_config_file(CONFIG_PATH) 负责
-    #（仅确有旧 kind 时才写，且 save_config 自带 .bak 备份）。
+    # 旧配置 kind 迁移（zhanlu1 -> zhanlu）。
     if isinstance(cfg, dict):
         cfg, changed = normalize_legacy_kinds(cfg)
         if changed:
-            log.info("配置 kind 已按新命名迁移（Kilo=zhanlu_kilo, 直连=zhanlu），"
-                     "下次保存配置时写回 kind_schema=%s", KIND_SCHEMA)
+            log.info("配置 kind 已迁移（直连=zhanlu），下次保存配置时写回 kind_schema=%s",
+                     KIND_SCHEMA)
     return cfg
 
 
@@ -86,7 +84,7 @@ def load_config_safe(path=CONFIG_PATH):
 
 
 def _migrate_config_file(path):
-    """启动时把磁盘上的旧 kind（zhanlu/zhanlu1）迁移成新命名并写回。
+    """启动时把磁盘上的旧 kind（zhanlu1）迁移成直连 zhanlu 并写回。
 
     仅当确有旧 kind 时才写盘（save_config 自带 .bak 备份）；
     有顶层 kind_schema=2 标记的配置直接跳过，幂等。
@@ -102,8 +100,7 @@ def _migrate_config_file(path):
     try:
         from config_editor import save_config
         save_config(cfg, path)
-        log.info("配置 kind 已迁移写盘：Kilo 桥接=zhanlu_kilo，直连=zhanlu（kind_schema=%s）",
-                 KIND_SCHEMA)
+        log.info("配置 kind 已迁移写盘：直连=zhanlu（kind_schema=%s）", KIND_SCHEMA)
         return True
     except Exception as exc:  # noqa: BLE001 - 写盘失败仍可继续用内存迁移结果启动
         log.warning("配置 kind 迁移写盘失败（已用内存迁移结果继续）：%r", exc)
@@ -265,7 +262,11 @@ print_topology()
 
 
 async def _loop_lag_watch():
-    """事件循环卡顿探针：>0.5s 时把当前线程栈打进日志，定位 healthz 偶发超时。"""
+    """事件循环卡顿探针：>0.5s 时把当前线程最内层调用栈打进日志，定位 healthz 偶发超时。
+
+    必须打印最内层帧：format_stack(frame, limit=20) 给的是最外层 20 帧（全是 uvicorn
+    启动栈），卡在哪儿根本看不到。
+    """
     loop = asyncio.get_running_loop()
     last = loop.time()
     while True:
@@ -275,8 +276,13 @@ async def _loop_lag_watch():
         if lag > 0.5:
             import traceback
             frame = sys._current_frames().get(threading.get_ident())
-            stack = "".join(traceback.format_stack(frame, limit=20)) if frame else ""
-            log.warning("事件循环卡顿 %.2fs:\n%s", lag, stack)
+            if frame:
+                frames = traceback.format_stack(frame)
+                stack = "（最内层 %d/%d 帧）\n%s" % (
+                    min(len(frames), 25), len(frames), "".join(frames[-25:]))
+            else:
+                stack = "（无栈）"
+            log.warning("事件循环卡顿 %.2fs: %s", lag, stack)
         last = now
 
 
@@ -300,7 +306,7 @@ def create_app():
         # 同步联网（缓存过期时后台刷新，避免 healthz 卡超时触发托盘自愈重启）。
         # 这里后台拉一次，让新模型在启动后即进入静态表之外的发现缓存。
         for a in (POOL.adapters if POOL else []):
-            if getattr(a, "kind", "") in ("zhanlu", "zhanlu_kilo"):
+            if getattr(a, "kind", "") == "zhanlu":
                 threading.Thread(target=a.provider_meta, daemon=True).start()
         app.state.lag_task = asyncio.create_task(_loop_lag_watch())
 

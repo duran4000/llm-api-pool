@@ -180,10 +180,10 @@ def test_protected_and_pool():
     # 2026-12-15：zhanlu 与 mobilework 同属内置通道
     zl_base = copy.deepcopy(BASE)
     zl_base["channels"].append(
-        {"id": "zl", "kind": "zhanlu_kilo", "name": "Zhanlu", "priority": 4})
+        {"id": "zl", "kind": "zhanlu", "name": "Zhanlu", "priority": 4})
     zl_old = copy.deepcopy(zl_base)
     zl_deleted = copy.deepcopy(zl_base)
-    zl_deleted["channels"] = [c for c in zl_deleted["channels"] if c["kind"] != "zhanlu_kilo"]
+    zl_deleted["channels"] = [c for c in zl_deleted["channels"] if c["kind"] != "zhanlu"]
     _, errs, _ = validate_config(zl_deleted, old_cfg=zl_old)
     check("删除 zhanlu 被拦截", any("内置通道" in e for e in errs), errs)
     zl_changed = copy.deepcopy(zl_base)
@@ -281,11 +281,10 @@ def test_reasoning_repair_preserved():
 
 
 def test_kind_rename_migration():
-    """kind 彻底统一：旧 zhanlu/zhanlu1 迁移到 zhanlu_kilo/zhanlu，且幂等。"""
+    """旧配置 kind 迁移：zhanlu1 -> zhanlu，且幂等。"""
     from config_editor import normalize_legacy_kinds, KIND_SCHEMA
     old = {
         "channels": [
-            {"id": "zhanlu-kilo", "kind": "zhanlu", "name": "Kilo"},
             {"id": "zhanlu", "kind": "zhanlu1", "name": "直连"},
             {"id": "web", "kind": "web", "name": "网页"},
         ],
@@ -293,19 +292,17 @@ def test_kind_rename_migration():
     cfg, changed = normalize_legacy_kinds(copy.deepcopy(old))
     check("旧配置触发迁移", changed is True)
     kinds = {c["id"]: c["kind"] for c in cfg["channels"]}
-    check("Kilo 旧 kind → zhanlu_kilo", kinds["zhanlu-kilo"] == "zhanlu_kilo", kinds)
     check("直连旧 kind → zhanlu", kinds["zhanlu"] == "zhanlu", kinds)
     check("其它通道不动", kinds["web"] == "web", kinds)
     check("迁移写 kind_schema", cfg.get("kind_schema") == KIND_SCHEMA, cfg.get("kind_schema"))
-    # 幂等：再迁移一次不改变，也不会把新直连 zhanlu 误迁成 zhanlu_kilo
+    # 幂等
     cfg2, changed2 = normalize_legacy_kinds(copy.deepcopy(cfg))
     check("迁移幂等", changed2 is False
           and {c["id"]: c["kind"] for c in cfg2["channels"]} == kinds)
 
-    # 新命名配置通过校验后必须保留 kind_schema，防止下次加载把直连当旧 Kilo 再迁一次
+    # 新命名配置通过校验后必须保留 kind_schema
     new_raw = {
         "channels": [
-            {"id": "zhanlu-kilo", "kind": "zhanlu_kilo", "name": "Kilo"},
             {"id": "zhanlu", "kind": "zhanlu", "name": "直连", "gateway": ""},
         ],
     }
@@ -313,23 +310,17 @@ def test_kind_rename_migration():
     check("新 kind 校验通过", not errs, errs)
     check("保存结果带 kind_schema", out.get("kind_schema") == KIND_SCHEMA, out.get("kind_schema"))
     out2, changed3 = normalize_legacy_kinds(copy.deepcopy(out))
-    # validate_config 会按优先级重排通道，这里按 id 比对，不依赖顺序
     check("保存后再加载不会再迁移", changed3 is False
-          and {c["id"]: c["kind"] for c in out2["channels"]}
-          == {"zhanlu-kilo": "zhanlu_kilo", "zhanlu": "zhanlu"},
+          and {c["id"]: c["kind"] for c in out2["channels"]} == {"zhanlu": "zhanlu"},
           {c["id"]: c["kind"] for c in out2["channels"]})
 
-    # 内置保护覆盖两个新 kind：删除拦截
+    # 内置保护覆盖 zhanlu：删除拦截
     old_new = copy.deepcopy(new_raw)
     old_new["kind_schema"] = KIND_SCHEMA
     del_cfg = copy.deepcopy(old_new)
     del_cfg["channels"] = [c for c in del_cfg["channels"] if c["kind"] != "zhanlu"]
     _, errs_d, _ = validate_config(del_cfg, old_cfg=old_new)
     check("删除 zhanlu（直连）被拦截", any("内置通道" in e for e in errs_d), errs_d)
-    del_kilo = copy.deepcopy(old_new)
-    del_kilo["channels"] = [c for c in del_kilo["channels"] if c["kind"] != "zhanlu_kilo"]
-    _, errs_k, _ = validate_config(del_kilo, old_cfg=old_new)
-    check("删除 zhanlu_kilo 被拦截", any("内置通道" in e for e in errs_k), errs_k)
 
 
 if __name__ == "__main__":
