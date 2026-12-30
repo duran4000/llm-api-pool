@@ -2476,3 +2476,25 @@ Windows 上客户端连上后立刻 RST（常见于连接池探测/客户端超�
   是线程池排队（已免疫）还是事件循环同步阻塞（按栈定位）。
 - `tests/test_health_monitor.py` 加 3 条守卫（healthz 为 async、不调 `pool.snapshot()`、
   有卡顿探针），43 PASS。
+
+### 3.18 mobilework 通道模型表是静态映射，不是自动检测（2026-12-30 修订）
+
+**现象**：管理页/通道模型列表里 mobilework 显示 3 个模型（auto / coding / dsv4.1-flash），
+但官方现在只剩 `auto`。
+
+**根因**：`app/adapters/mobilework.py` 的 `from_config()` 里 `defaults` 写死了 3 条映射，
+`config.json` 的 mobilework 通道未配置 `models` 覆盖，因此 `list_models()` 原样列出 3 条，
+**没有任何自动检测**。上游本地代理（端口文件 `~/.mobilework/model-proxy-port`，当时 11911）
+也没有 `/v1/models` 之类的动态模型列表端点（均 404），所以本通道无法自动发现模型，
+只能维护映射表或由 `config.json` 覆盖。
+
+**实测上游路径**（空 messages 的 POST，不触发模型调用）：
+- `/p/mw-auto/chat/completions` → 400 参数校验失败（路径存在，auto 可用）；
+- `/p/moma-coding-auto/chat/completions` → 404（已移除）；
+- `/p/moma-dsv4-1-flash/chat/completions` → 502 `model provider ... not registered in signing proxy`。
+
+**修复**：`defaults` 只保留 `auto`，`_resolve()` 空模型名默认也从 `dsv4.1-flash` 改为 `auto`；
+`config.json` 的 `model_pool` 里 `dsv4.1-flash@mobilework` 条目未擅自删除（用户配置），
+但适配器不再支持它，`/v1/models` 与路由自然过滤。官方以后上线新模型时，需在
+`config.json` 通道 `models` 或本文件 `defaults` 补映射。
+`tests/test_mobilework_msgid.py` 14 PASS（含「默认只列出 auto」「空模型名回退 auto」守卫）。

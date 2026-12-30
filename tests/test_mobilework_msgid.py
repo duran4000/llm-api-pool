@@ -36,7 +36,12 @@ def check(name, cond, detail=""):
 
 def make_adapter():
     a = MobileWorkAdapter.from_config(
-        "mw", {"name": "test", "port_file": "/nonexistent"})
+        "mw", {"name": "test", "port_file": "/nonexistent",
+               "models": {"auto": {"upstream_path": "mw-auto",
+                                   "upstream_model": "auto", "context": 196608},
+                          "dsv4.1-flash": {"upstream_path": "moma-dsv4-1-flash",
+                                           "upstream_model": "dsv4.1-flash",
+                                           "context": 389120}}})
     a._read_proxy_port = lambda: 11911
     return a
 
@@ -144,11 +149,22 @@ def test_stream_returns_id():
     check("流式 usage 带 ID", str(usage.get("_msg_id", "")).startswith("msg_"), usage)
 
 
+def test_defaults_match_upstream():
+    """2026-12-30：官方只剩 auto，coding / dsv4.1-flash 已下线，不得继续写死。"""
+    a = MobileWorkAdapter.from_config(
+        "mw", {"name": "test", "port_file": "/nonexistent"})
+    check("默认只列出 auto", [m["id"] for m in a.list_models()] == ["auto"],
+          [m["id"] for m in a.list_models()])
+    a._read_proxy_port = lambda: 11911
+    check("空模型名回退 auto", a._resolve("")[1] == "auto", a._resolve(""))
+
+
 if __name__ == "__main__":
     test_format()
     test_unique_same_millisecond()
     test_forward_sends_header()
     test_preflight_retry_reuses_same_id()
     test_stream_returns_id()
+    test_defaults_match_upstream()
     print("\n结果: %d PASS, %d FAIL" % (PASS, FAIL))
     sys.exit(1 if FAIL else 0)

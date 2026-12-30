@@ -71,16 +71,14 @@ class MobileWorkAdapter(Adapter):
     @classmethod
     def from_config(cls, cid, ch):
         mt = ch.get("models") or {}
+        # MobileWork 本地代理不提供 /v1/models 之类的动态模型列表端点，
+        # 映射表只能在这里维护（或在 config.json 通道 models 覆盖）。
+        # 2026-12-30 实测官方只剩 auto：moma-coding-auto 已 404，
+        # moma-dsv4-1-flash 报 "not registered in signing proxy"（502），
+        # 故移除已下架的两条，避免管理页与路由继续展示/派发不可用模型。
         defaults = {
             "auto": {"upstream_path": "mw-auto", "upstream_model": "auto",
                      "desc": "智能推荐（上游 deepseek-v4-flash）", "context": 196608},
-            "coding": {"upstream_path": "moma-coding-auto",
-                       "upstream_model": "moma/coding-auto",
-                       "desc": "MOMA 编码专用（上游 dsv4_910C）", "context": 196608},
-            "dsv4.1-flash": {"upstream_path": "moma-dsv4-1-flash",
-                             "upstream_model": "dsv4.1-flash",
-                             "desc": "MOMA 默认模型，支持读图，超长上下文",
-                             "context": 389120},
         }
         for k, v in defaults.items():
             mt.setdefault(k, v)
@@ -126,7 +124,7 @@ class MobileWorkAdapter(Adapter):
     def _resolve(self, client_model):
         key = (client_model or "").strip()
         if not key:
-            key = "dsv4.1-flash"
+            key = "auto"
         entry = self.model_table.get(key)
         if entry is None:
             for name, info in self.model_table.items():
