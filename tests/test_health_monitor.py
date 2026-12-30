@@ -306,10 +306,25 @@ def test_quiet_and_reset():
           s2["probe_total"] == 0 and s2["health_rate"] is None and s2["down"] is True, s2)
 
 
+def test_healthz_async_and_lag_watch():
+    """2026-12-30：healthz 必须 async（绕过 anyio 线程池饱和），并挂卡顿探针。"""
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    routes = (root / "app" / "routes.py").read_text(encoding="utf-8")
+    app_src = (root / "app" / "app.py").read_text(encoding="utf-8")
+    check("healthz 是 async def", '@router.get("/healthz")\nasync def healthz' in routes)
+    i = routes.find("async def healthz")
+    seg = routes[i:routes.find("\ndef aggregate_models", i)]
+    check("healthz 不调 pool.snapshot()", "adapters = pool.snapshot()" not in seg)
+    check("有事件循环卡顿探针", "async def _loop_lag_watch" in app_src
+          and "asyncio.create_task(_loop_lag_watch())" in app_src)
+
+
 if __name__ == "__main__":
     main()
     test_risk_cooldown_immediate_unreachable()
     test_overview_keeps_provider_attribution()
     test_quiet_and_reset()
+    test_healthz_async_and_lag_watch()
     print("\n最终 %d PASS, %d FAIL" % (PASS, FAIL))
     sys.exit(0 if FAIL == 0 else 1)

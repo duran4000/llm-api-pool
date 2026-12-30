@@ -2465,3 +2465,14 @@ Windows 上客户端连上后立刻 RST（常见于连接池探测/客户端超�
 **验证**：`tests/test_meta_async.py` 13 PASS（慢 HTTP 夹具下 `list_models()` /
 `supports_model()` 均在 0.1s 内返回，刷新期间 `_meta_lock` 不争用，后台完成后新模型可见，
 且只刷新一次）；`test_zhanlu_discover.py` 45 PASS。
+
+**2026-12-30 追加：healthz 偶发超时的最后一类来源**
+- `/healthz` 原来是 `sync def`，FastAPI 会丢进 anyio 默认线程池（40 线程）。上游慢/重试链
+  一旦把线程池占满，healthz 即使已纯内存也会排队超过托盘 2.5s 超时；对照实验
+  （`E:/Temp/test_pool_queue.py`，40 个 5s 慢请求占满线程池）：`/sync_hz` 3s 超时失败，
+  `/async_hz` 200 / 13ms。现改为 `async def healthz`，直接绕过线程池。
+- `app.py` 增加 `_loop_lag_watch()`：每 0.25s 检查事件循环延迟，超过 0.5s 把当前线程栈
+  打进 `pool.err.log`（`事件循环卡顿 X.XXs`）。若以后仍有 healthz 超时，日志可直接归因
+  是线程池排队（已免疫）还是事件循环同步阻塞（按栈定位）。
+- `tests/test_health_monitor.py` 加 3 条守卫（healthz 为 async、不调 `pool.snapshot()`、
+  有卡顿探针），43 PASS。

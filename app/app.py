@@ -7,6 +7,7 @@ llm-api-pool 应用入口
 支持管理页「配置热重载」：apply_config() 会在不重启进程的前提下重建池子、
 刷新鉴权密钥与对外白名单（README 有说明哪些变更需要重启、哪些即时生效）。
 """
+import asyncio
 import json
 import os
 import sys
@@ -263,6 +264,22 @@ print_topology()
 # ---------------------------------------------------------------- FastAPI
 
 
+async def _loop_lag_watch():
+    """事件循环卡顿探针：>0.5s 时把当前线程栈打进日志，定位 healthz 偶发超时。"""
+    loop = asyncio.get_running_loop()
+    last = loop.time()
+    while True:
+        await asyncio.sleep(0.25)
+        now = loop.time()
+        lag = now - last
+        if lag > 0.5:
+            import traceback
+            frame = sys._current_frames().get(threading.get_ident())
+            stack = "".join(traceback.format_stack(frame, limit=20)) if frame else ""
+            log.warning("事件循环卡顿 %.2fs:\n%s", lag, stack)
+        last = now
+
+
 def create_app():
     global APP
     from fastapi import FastAPI
@@ -285,6 +302,7 @@ def create_app():
         for a in (POOL.adapters if POOL else []):
             if getattr(a, "kind", "") in ("zhanlu", "zhanlu_kilo"):
                 threading.Thread(target=a.provider_meta, daemon=True).start()
+        app.state.lag_task = asyncio.create_task(_loop_lag_watch())
 
     @app.on_event("shutdown")
     def _stop_health_monitor():
@@ -292,6 +310,9 @@ def create_app():
             HEALTH_MONITOR.stop()
         if MODEL_HEALTH is not None:
             MODEL_HEALTH.stop()
+        task = getattr(app.state, "lag_task", None)
+        if task is not None and not task.done():
+            task.cancel()
 
     app.state.pool = POOL
     app.state.config_path = CONFIG_PATH
