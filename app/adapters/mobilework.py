@@ -57,6 +57,16 @@ PREFLIGHT_RE = re.compile(
 )
 
 
+# MobileWork 本地代理不提供 /v1/models 之类的动态模型列表端点，映射表只能
+# 在此维护（或由 config.json 通道 models 覆盖）。管理页「模型检测」也复用这
+# 一份，避免两处写死不同步。2026-12-30 实测官方只剩 auto：moma-coding-auto
+# 已 404，moma-dsv4-1-flash 报 "not registered in signing proxy"（502）。
+DEFAULT_MODELS = {
+    "auto": {"upstream_path": "mw-auto", "upstream_model": "auto",
+             "desc": "智能推荐（上游 deepseek-v4-flash）", "context": 196608},
+}
+
+
 class MobileWorkAdapter(Adapter):
     kind = "mobilework"
 
@@ -71,16 +81,7 @@ class MobileWorkAdapter(Adapter):
     @classmethod
     def from_config(cls, cid, ch):
         mt = ch.get("models") or {}
-        # MobileWork 本地代理不提供 /v1/models 之类的动态模型列表端点，
-        # 映射表只能在这里维护（或在 config.json 通道 models 覆盖）。
-        # 2026-12-30 实测官方只剩 auto：moma-coding-auto 已 404，
-        # moma-dsv4-1-flash 报 "not registered in signing proxy"（502），
-        # 故移除已下架的两条，避免管理页与路由继续展示/派发不可用模型。
-        defaults = {
-            "auto": {"upstream_path": "mw-auto", "upstream_model": "auto",
-                     "desc": "智能推荐（上游 deepseek-v4-flash）", "context": 196608},
-        }
-        for k, v in defaults.items():
+        for k, v in DEFAULT_MODELS.items():
             mt.setdefault(k, v)
         return cls(
             cid=cid,

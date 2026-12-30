@@ -112,16 +112,9 @@ def probe_mobilework(ch):
     return models, "来源：本地配置表（代理未提供 /models 接口）", "；".join(errors)
 
 
-# 与 MobileWorkAdapter.from_config 的默认模型表保持一致：代理未提供 /models
-# 且配置里也没写 models 时，至少给出这三个已知候选。
-_MW_DEFAULTS = {
-    "auto": {"upstream_path": "mw-auto", "upstream_model": "auto",
-             "desc": "智能推荐（上游 deepseek-v4-flash）", "context": 196608},
-    "coding": {"upstream_path": "moma-coding-auto", "upstream_model": "moma/coding-auto",
-               "desc": "MOMA 编码专用", "context": 196608},
-    "dsv4.1-flash": {"upstream_path": "moma-dsv4-1-flash", "upstream_model": "dsv4.1-flash",
-                     "desc": "大上下文快速模型，支持读图", "context": 389120},
-}
+# 与 MobileWorkAdapter.from_config 复用同一份默认表，避免管理页「模型检测」
+# 与路由表各写一份、下架模型在页面残留。
+from adapters.mobilework import DEFAULT_MODELS as _MW_DEFAULTS  # noqa: E402
 
 
 def _from_model_table(ch):

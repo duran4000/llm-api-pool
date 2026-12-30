@@ -157,6 +157,12 @@ def test_defaults_match_upstream():
           [m["id"] for m in a.list_models()])
     a._read_proxy_port = lambda: 11911
     check("空模型名回退 auto", a._resolve("")[1] == "auto", a._resolve(""))
+    import adapters.mobilework as amw, model_probe
+    check("管理页探测复用同一份表",
+          model_probe._MW_DEFAULTS is amw.DEFAULT_MODELS)
+    check("模型检测只列出 auto",
+          [m["id"] for m in model_probe._from_model_table({})] == ["auto"],
+          [m["id"] for m in model_probe._from_model_table({})])
 
 
 if __name__ == "__main__":

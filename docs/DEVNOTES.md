@@ -2497,4 +2497,9 @@ Windows 上客户端连上后立刻 RST（常见于连接池探测/客户端超�
 `config.json` 的 `model_pool` 里 `dsv4.1-flash@mobilework` 条目未擅自删除（用户配置），
 但适配器不再支持它，`/v1/models` 与路由自然过滤。官方以后上线新模型时，需在
 `config.json` 通道 `models` 或本文件 `defaults` 补映射。
-`tests/test_mobilework_msgid.py` 14 PASS（含「默认只列出 auto」「空模型名回退 auto」守卫）。
+**管理页「模型检测」的第二份写死表**：`app/model_probe.py` 里另有一份 `_MW_DEFAULTS`
+（与适配器表三条相同、desc 文字略不同），`probe_mobilework()` 在代理无 `/models` 时回退到它，
+所以只改 `mobilework.py` 后页面上仍显示 3 个。现将 `mobilework.py` 的 defaults 提为模块级
+`DEFAULT_MODELS`，`model_probe.py` 改为 `from adapters.mobilework import DEFAULT_MODELS as _MW_DEFAULTS`，
+两处共用单一数据源。`tests/test_mobilework_msgid.py` 16 PASS（含「默认只列出 auto」「空模型名
+回退 auto」「管理页探测复用同一份表」「模型检测只列出 auto」守卫）。
