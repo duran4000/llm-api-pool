@@ -1746,6 +1746,13 @@ token 未变，重加密 `profileCipher`），并把轮换 token 存进 `.direct
 `INVALID_REFRESH_TOKEN` 则重读磁盘凭据（客户端可能刚轮换过）再试一次。缓存按 `sessionId` +
 `channel` 双重校验，切账号不会复用旧 token。
 
+**回写必须保留 `cipherVersion`**（2026-12-31 实机事故）：客户端 `decryptProfile` 强制校验
+`profileCipher.cipherVersion === "zhanlu-credential-v1"`，否则报 `Unable to decrypt credential
+(invalid ciphertext or unsupported version)` 且无法登录；Python 侧解密不看该字段，所以中转
+照常跑、只有客户端坏掉。回写时务必以原 `profileCipher` 为底 dict 只替换 `iv/data/tag`，
+并显式写 `"cipherVersion": PROFILE_CIPHER_VERSION`。事故修复：补回字段 + 重启服务，
+客户端随后启动的新进程无解密报错，中转真实请求 200。
+
 **排障警告**：手动探测协议时若调了一次真 refresh 却没把轮换 token 写回官方文件，客户端的
 refreshToken 会立即失效（`INVALID_REFRESH_TOKEN`），需在客户端重新登录一次恢复会话。
 

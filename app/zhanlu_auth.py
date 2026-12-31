@@ -35,6 +35,7 @@ DEFAULT_CLOUD_BASE = "https://ecloud.10086.cn/api/query/zhanlu-cloud"
 DEFAULT_GATEWAY = "https://ecloud.10086.cn/api/query/aigateway"
 TOKEN_CACHE = ".direct-token.json"
 PROFILE_AAD = "zhanlu-profile-v2"
+PROFILE_CIPHER_VERSION = "zhanlu-credential-v1"
 DEVICE_AAD = "zhanlu-device-v1"
 # accessToken 提前 90s 刷新，避免边界 401
 _TOKEN_SKEW_SEC = 90.0
@@ -375,11 +376,21 @@ class ZhanluDirectAuth(object):
                 prof, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
                 PROFILE_AAD.encode("utf-8"))
             import base64 as _b64
-            acc["metadata"]["profileCipher"] = json.dumps({
+            # 客户端 decryptProfile 强制要求 cipherVersion == zhanlu-credential-v1，
+            # 缺这个字段会让官方客户端报「Unable to decrypt credential」且登不上。
+            # 保留原 profileCipher 的所有字段，只更新密文三元组。
+            old_pc = acc["metadata"].get("profileCipher")
+            if isinstance(old_pc, str):
+                old_pc = json.loads(old_pc)
+            new_pc = dict(old_pc or {})
+            new_pc.update({
                 "iv": _b64.b64encode(iv).decode("ascii"),
                 "data": _b64.b64encode(enc[:-16]).decode("ascii"),
                 "tag": _b64.b64encode(enc[-16:]).decode("ascii"),
-            }, separators=(",", ":"))
+                "cipherVersion": PROFILE_CIPHER_VERSION,
+            })
+            acc["metadata"]["profileCipher"] = json.dumps(
+                new_pc, separators=(",", ":"))
             tmp = path + ".direct-tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(auth, f, ensure_ascii=False, separators=(",", ":"))

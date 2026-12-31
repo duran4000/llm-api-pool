@@ -253,6 +253,13 @@ def t_lingji_active():
         cs = json.loads(b._profile_of(auth["accounts"]["lingji"])["cloudSession"])
         check("轮换 refreshToken 回写官方凭据",
               cs["refreshToken"] == "FAKE_ROTATED_REFRESH_1", cs["refreshToken"])
+        pc = auth["accounts"]["lingji"]["metadata"]["profileCipher"]
+        pc = json.loads(pc) if isinstance(pc, str) else pc
+        check("回写保留 cipherVersion（客户端可解密）",
+              pc.get("cipherVersion") == "zhanlu-credential-v1", pc.get("cipherVersion"))
+        check("回写 iv/tag 长度符合 AES-GCM",
+              len(base64.b64decode(pc["iv"])) == 12
+              and len(base64.b64decode(pc["tag"])) == 16)
         check("ecloud inactive 未被改写",
               "REFRESH1" in json.loads(
                   b._profile_of(auth["accounts"]["ecloud"])["cloudSession"])["refreshToken"])
